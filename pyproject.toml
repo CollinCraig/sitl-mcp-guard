@@ -7,6 +7,8 @@ name = "sitl-mcp-guard"
 version = "0.1.0"
 description = "Safety-gated MCP server for ArduPilot SITL: a deterministic gate between an agent and the vehicle"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.10"
 dependencies = ["mcp>=2,<3"]
 

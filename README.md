@@ -131,3 +131,7 @@ scripts/sitl_smoke_test.py               smoke test on a running SITL
 scripts/run_sitl_smoke.sh                starts SITL in a private namespace, then the smoke test
 evidence/                                audit transcript of a real SITL run
 ```
+
+## License
+
+MIT. See [LICENSE](LICENSE).
