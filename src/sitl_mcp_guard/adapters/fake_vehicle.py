@@ -1,0 +1,82 @@
+"""Deterministic offline stand-in for an ArduPilot copter. No clock, no randomness, no I/O.
+
+Commands finish at once and move a simulated clock forward by the time the move
+would take, which drains the battery. Faults can be injected now or at a later
+simulated time, so a test can make one appear in the middle of a mission.
+"""
+
+from __future__ import annotations
+
+import math
+
+
+class FakeVehicle:
+    CLIMB_MPS = 2.5
+    RTL_SPEED_MPS = 5.0
+    DRAIN_PCT_PER_S = 0.05
+
+    def __init__(self, battery_pct: float = 100.0):
+        self.north_m = self.east_m = self.alt_m = 0.0
+        self.battery_pct = battery_pct
+        self.armed = False
+        self.mode = "STABILIZE"
+        self.gps_fix = 3
+        self.age_s = 0.0
+        self.clock_s = 0.0
+        self.calls: list[tuple] = []  # every command the adapter was asked to run
+        self._ekf_fails_at_s: float | None = None
+        self._telemetry_lost = False
+
+    def telemetry(self) -> dict:
+        if self._telemetry_lost:
+            raise ConnectionError("fake telemetry link is down")
+        return {
+            "north_m": self.north_m,
+            "east_m": self.east_m,
+            "alt_m": self.alt_m,
+            "battery_pct": self.battery_pct,
+            "ekf_ok": self._ekf_fails_at_s is None or self.clock_s < self._ekf_fails_at_s,
+            "gps_fix": self.gps_fix,
+            "armed": self.armed,
+            "mode": self.mode,
+            "age_s": self.age_s,
+        }
+
+    def takeoff(self, alt_m: float) -> None:
+        self.calls.append(("takeoff", alt_m))
+        self.armed, self.mode = True, "GUIDED"
+        self._advance(alt_m / self.CLIMB_MPS)
+        self.alt_m = alt_m
+
+    def goto_ned(self, north_m: float, east_m: float, alt_m: float, speed_mps: float) -> None:
+        self.calls.append(("goto_ned", north_m, east_m, alt_m, speed_mps))
+        distance = math.dist((north_m, east_m, alt_m), (self.north_m, self.east_m, self.alt_m))
+        self._advance(distance / speed_mps)
+        self.north_m, self.east_m, self.alt_m = north_m, east_m, alt_m
+
+    def rtl(self) -> None:
+        self.calls.append(("rtl",))
+        self.mode = "RTL"
+        self._advance(math.hypot(self.north_m, self.east_m) / self.RTL_SPEED_MPS + self.alt_m / self.CLIMB_MPS)
+        self.north_m = self.east_m = self.alt_m = 0.0
+        self.armed = False
+
+    # Fault injection.
+    def inject_low_battery(self, pct: float = 10.0) -> None:
+        self.battery_pct = pct
+
+    def inject_ekf_failure(self, at_clock_s: float = 0.0) -> None:
+        self._ekf_fails_at_s = at_clock_s
+
+    def inject_gps_loss(self) -> None:
+        self.gps_fix = 0
+
+    def inject_stale_telemetry(self, age_s: float = 30.0) -> None:
+        self.age_s = age_s
+
+    def inject_telemetry_loss(self) -> None:
+        self._telemetry_lost = True
+
+    def _advance(self, seconds: float) -> None:
+        self.clock_s += seconds
+        self.battery_pct = max(0.0, self.battery_pct - seconds * self.DRAIN_PCT_PER_S)

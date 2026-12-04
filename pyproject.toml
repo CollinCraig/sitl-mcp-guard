@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "sitl-mcp-guard"
+version = "0.1.0"
+description = "Safety-gated MCP server for ArduPilot SITL: a deterministic gate between an agent and the vehicle"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["mcp>=2,<3"]
+
+[project.optional-dependencies]
+sitl = ["pymavlink>=2.4.40"]
+dev = ["pytest>=8"]
+
+[project.scripts]
+sitl-mcp-guard = "sitl_mcp_guard.server:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/sitl_mcp_guard"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

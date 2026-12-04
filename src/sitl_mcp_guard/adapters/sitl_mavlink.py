@@ -1,0 +1,196 @@
+"""pymavlink adapter for ArduPilot Copter SITL. Simulator only: never tested on hardware.
+
+It executes commands the safety gate already approved and reads telemetry from
+HEARTBEAT, GLOBAL_POSITION_INT, SYS_STATUS, EKF_STATUS_REPORT, GPS_RAW_INT and
+HOME_POSITION. No background thread: each read drops whatever is queued on the
+socket and waits for new messages, so a reading is never older than the wait.
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import time
+
+os.environ.setdefault("MAVLINK20", "1")  # must be set before pymavlink is imported
+
+from pymavlink import mavutil  # noqa: E402
+
+mavlink = mavutil.mavlink
+
+M_PER_E7_DEG = 0.011131884502145034  # metres per 1e-7 degree of latitude (ArduPilot LOCATION_SCALING_FACTOR)
+STATE_MESSAGES = ("HEARTBEAT", "GLOBAL_POSITION_INT", "SYS_STATUS", "EKF_STATUS_REPORT", "GPS_RAW_INT", "HOME_POSITION")
+EKF_REQUIRED = (
+    mavlink.EKF_ATTITUDE | mavlink.EKF_VELOCITY_HORIZ | mavlink.EKF_POS_HORIZ_ABS | mavlink.EKF_POS_VERT_ABS
+)
+EKF_BAD = mavlink.EKF_CONST_POS_MODE | mavlink.EKF_UNINITIALIZED
+POSITION_ONLY = (
+    mavlink.POSITION_TARGET_TYPEMASK_VX_IGNORE
+    | mavlink.POSITION_TARGET_TYPEMASK_VY_IGNORE
+    | mavlink.POSITION_TARGET_TYPEMASK_VZ_IGNORE
+    | mavlink.POSITION_TARGET_TYPEMASK_AX_IGNORE
+    | mavlink.POSITION_TARGET_TYPEMASK_AY_IGNORE
+    | mavlink.POSITION_TARGET_TYPEMASK_AZ_IGNORE
+    | mavlink.POSITION_TARGET_TYPEMASK_YAW_IGNORE
+    | mavlink.POSITION_TARGET_TYPEMASK_YAW_RATE_IGNORE
+)
+
+
+class SitlMavlinkVehicle:
+    ARRIVE_M = 0.5  # a move is done when the vehicle is this close to its target
+
+    def __init__(self, url: str = "udpin:127.0.0.1:14550", connect_timeout_s: float = 60.0, rate_hz: float = 5.0):
+        self.master = mavutil.mavlink_connection(url, source_system=255)
+        if self.master.wait_heartbeat(timeout=connect_timeout_s) is None:
+            raise ConnectionError(f"no MAVLink heartbeat on {url} within {connect_timeout_s:.0f} s")
+        for name in STATE_MESSAGES[1:]:  # HEARTBEAT is always sent at 1 Hz
+            message_id = getattr(mavlink, f"MAVLINK_MSG_ID_{name}")
+            self._command(mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, message_id, 1e6 / rate_hz)
+        self.firmware = self._firmware()
+        self._home: tuple[int, int] | None = None  # latitude, longitude in 1e-7 degrees
+        self.max_goto_ground_speed_mps = 0.0  # highest ground speed seen while flying a goto
+
+    # ---- Vehicle protocol ----
+
+    def telemetry(self) -> dict:
+        got = self._fresh(STATE_MESSAGES)
+        heartbeat, position, status, ekf, gps, home = (got.get(name, (0.0, None))[1] for name in STATE_MESSAGES)
+        if home is not None:
+            self._home = (home.latitude, home.longitude)
+        north = east = None
+        if position is not None and home is not None:
+            north, east = self._north_east(position.lat, position.lon)
+        complete = len(got) == len(STATE_MESSAGES)
+        return {
+            "north_m": north,
+            "east_m": east,
+            "alt_m": position.relative_alt / 1000.0 if position else None,
+            "battery_pct": float(status.battery_remaining) if status and status.battery_remaining >= 0 else None,
+            "ekf_ok": bool(ekf and ekf.flags & EKF_REQUIRED == EKF_REQUIRED and not ekf.flags & EKF_BAD),
+            "gps_fix": gps.fix_type if gps else None,
+            "armed": bool(heartbeat.base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED) if heartbeat else None,
+            "mode": mavutil.mode_string_v10(heartbeat) if heartbeat else None,
+            "firmware": self.firmware,
+            "max_goto_ground_speed_mps": round(self.max_goto_ground_speed_mps, 2),
+            # Age of the oldest reading. None when any message is missing, which the gate denies.
+            "age_s": round(time.monotonic() - min(stamp for stamp, _ in got.values()), 3) if complete else None,
+        }
+
+    def takeoff(self, alt_m: float) -> None:
+        self._set_mode("GUIDED")
+        self._arm()
+        self._command(mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, alt_m)
+        self._wait_for(f"climb to {alt_m} m", lambda: self._position()[2] >= alt_m - self.ARRIVE_M, 30 + 4 * alt_m)
+
+    def goto_ned(self, north_m: float, east_m: float, alt_m: float, speed_mps: float) -> None:
+        if self._heartbeat().custom_mode != self.master.mode_mapping()["GUIDED"]:
+            raise RuntimeError("vehicle is not in GUIDED mode")
+        target = (north_m, east_m, alt_m)
+        distance = math.dist(self._position(), target)
+        lat, lon = self._lat_lon(north_m, east_m)
+        self.master.mav.set_position_target_global_int_send(
+            0, self.master.target_system, self.master.target_component,
+            mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, POSITION_ONLY,
+            lat, lon, alt_m, 0, 0, 0, 0, 0, 0, 0, 0,
+        )  # fmt: skip
+        # The speed goes after the target on purpose. The first position target after a takeoff
+        # restarts Copter's guided position controller, which resets its speed limit to the
+        # WPNAV default and discards a speed set earlier (found by the SITL smoke test).
+        self._command(mavlink.MAV_CMD_DO_CHANGE_SPEED, 1, speed_mps, -1)  # 1 = ground speed, -1 = keep throttle
+        arrived = lambda: math.dist(self._position(track_speed=True), target) <= self.ARRIVE_M  # noqa: E731
+        self._wait_for(f"arrival at {target}", arrived, 30 + 3 * distance / speed_mps)
+
+    def rtl(self) -> None:
+        self._set_mode("RTL")
+
+    # ---- MAVLink plumbing ----
+
+    def _fresh(self, names, timeout_s: float = 3.0) -> dict:
+        """Drop everything already queued, then wait for one new message of each named type."""
+        while self.master.recv_match(blocking=False) is not None:
+            pass
+        got: dict = {}
+        deadline = time.monotonic() + timeout_s
+        while len(got) < len(names) and time.monotonic() < deadline:
+            message = self.master.recv_match(type=list(names), blocking=True, timeout=0.2)
+            if message is not None and message.get_srcSystem() == self.master.target_system:
+                got[message.get_type()] = (time.monotonic(), message)
+        return got
+
+    def _firmware(self) -> str | None:
+        """Version and git hash the vehicle reports about itself, for the audit log."""
+        self._command(mavlink.MAV_CMD_REQUEST_MESSAGE, mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION)
+        version = self.master.recv_match(type="AUTOPILOT_VERSION", blocking=True, timeout=3.0)
+        if version is None:
+            return None
+        number = version.flight_sw_version
+        git_hash = bytes(version.flight_custom_version).rstrip(b"\0").decode("ascii", "replace")
+        return f"ArduPilot {number >> 24 & 255}.{number >> 16 & 255}.{number >> 8 & 255} ({git_hash})"
+
+    def _heartbeat(self):
+        got = self._fresh(("HEARTBEAT",))
+        if "HEARTBEAT" not in got:
+            raise TimeoutError("no heartbeat from the vehicle")
+        return got["HEARTBEAT"][1]
+
+    def _position(self, track_speed: bool = False) -> tuple[float, float, float]:
+        got = self._fresh(("GLOBAL_POSITION_INT",))
+        if "GLOBAL_POSITION_INT" not in got or self._home is None:
+            raise TimeoutError("no position from the vehicle")
+        position = got["GLOBAL_POSITION_INT"][1]
+        if track_speed:
+            ground_speed = math.hypot(position.vx, position.vy) / 100.0
+            self.max_goto_ground_speed_mps = max(self.max_goto_ground_speed_mps, ground_speed)
+        return (*self._north_east(position.lat, position.lon), position.relative_alt / 1000.0)
+
+    def _north_east(self, lat: int, lon: int) -> tuple[float, float]:
+        home_lat, home_lon = self._home
+        east_scale = M_PER_E7_DEG * math.cos(math.radians(home_lat * 1e-7))
+        return (lat - home_lat) * M_PER_E7_DEG, (lon - home_lon) * east_scale
+
+    def _lat_lon(self, north_m: float, east_m: float) -> tuple[int, int]:
+        home_lat, home_lon = self._home
+        east_scale = M_PER_E7_DEG * math.cos(math.radians(home_lat * 1e-7))
+        return home_lat + round(north_m / M_PER_E7_DEG), home_lon + round(east_m / east_scale)
+
+    def _command(self, command: int, *params: float, timeout_s: float = 3.0) -> None:
+        """Send one COMMAND_LONG and require the vehicle to answer MAV_RESULT_ACCEPTED."""
+        padded = [*params, *([0] * (7 - len(params)))]
+        self.master.mav.command_long_send(
+            self.master.target_system, self.master.target_component, command, 0, *padded
+        )
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            ack = self.master.recv_match(type="COMMAND_ACK", blocking=True, timeout=0.5)
+            if ack is not None and ack.command == command:
+                if ack.result != mavlink.MAV_RESULT_ACCEPTED:
+                    raise RuntimeError(f"vehicle refused command {command}: MAV_RESULT {ack.result}")
+                return
+        raise TimeoutError(f"no COMMAND_ACK for command {command}")
+
+    def _set_mode(self, name: str) -> None:
+        mode_id = self.master.mode_mapping()[name]
+        self._command(mavlink.MAV_CMD_DO_SET_MODE, mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, mode_id)
+        self._wait_for(f"mode {name}", lambda: self._heartbeat().custom_mode == mode_id, 5)
+
+    def _arm(self, timeout_s: float = 30.0) -> None:
+        """Arm. Pre-arm checks can still be settling, so a refusal is retried until the timeout."""
+        deadline = time.monotonic() + timeout_s
+        while True:
+            try:
+                self._command(mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 1)
+                break
+            except RuntimeError:
+                if time.monotonic() >= deadline:
+                    raise
+                time.sleep(2.0)
+        armed = lambda: bool(self._heartbeat().base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED)  # noqa: E731
+        self._wait_for("armed state", armed, 5)
+
+    @staticmethod
+    def _wait_for(what: str, condition, timeout_s: float) -> None:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            if condition():
+                return
+        raise TimeoutError(f"timed out after {timeout_s:.0f} s waiting for {what}")
