@@ -17,7 +17,7 @@ import pytest
 from mcp import Client
 
 from sitl_mcp_guard import audit, server
-from sitl_mcp_guard.adapters import require_loopback_url
+from sitl_mcp_guard.adapters import FlightModeChanged, require_loopback_url
 from sitl_mcp_guard.adapters.fake_vehicle import FakeVehicle
 from sitl_mcp_guard.guard import Guard
 from sitl_mcp_guard.safety_gate import SafetyPolicy
@@ -406,6 +406,24 @@ def test_abort_sends_no_rtl_to_a_disarmed_vehicle(airborne):
     assert answer["outcome"].startswith("aborted, no RTL sent: vehicle is disarmed (before waypoint 1: armed_state")
     assert ("rtl",) not in airborne.vehicle.calls
     assert airborne.records("outcome")[-1]["abort_trigger_telemetry"]["armed"] is False
+
+
+@pytest.mark.parametrize("tool,arguments", [
+    ("propose_goto_ned", {"north_m": 10, "east_m": 0, "alt_m": 10}),
+    ("propose_inspection_grid", {"waypoints": [waypoint(10, 0)]}),
+])
+def test_observed_takeover_survives_loss_of_the_followup_sample(airborne, tool, arguments):
+    trigger = {"mode": "LOITER", "armed": True, "alt_m": 10.0}
+    def takeover(*args):
+        airborne.vehicle.inject_telemetry_loss()
+        raise FlightModeChanged("LOITER", trigger)
+
+    airborne.vehicle.goto_ned = takeover
+    rtl_calls = []
+    airborne.vehicle.rtl = lambda: rtl_calls.append(True)
+    answer = airborne.call(tool, **arguments)
+    assert answer["abort_rule"] == "flight_mode" and rtl_calls == []
+    assert airborne.records("outcome")[-1]["abort_trigger_telemetry"] == trigger
 
 
 def test_abort_commands_rtl_when_the_vehicle_state_is_unknown(airborne):

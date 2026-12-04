@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import threading
 
-from sitl_mcp_guard.adapters import Vehicle
+from sitl_mcp_guard.adapters import FlightModeChanged, Vehicle
 from sitl_mcp_guard.audit import AuditLog
 from sitl_mcp_guard.safety_gate import GateDecision, SafetyPolicy, evaluate
 
@@ -84,6 +84,8 @@ class Guard:
                 self.vehicle.takeoff(cmd["alt_m"])
             else:
                 self.vehicle.goto_ned(cmd["north_m"], cmd["east_m"], cmd["alt_m"], cmd["speed_mps"])
+        except FlightModeChanged as exc:
+            return self._mode_abort(tool, exc)
         except Exception as exc:
             if cmd["type"] == "rtl":
                 return self._outcome(tool, f"failed: RTL command error: {type(exc).__name__}: {exc}")
@@ -109,11 +111,19 @@ class Guard:
             target = leg.sanitized_cmd
             try:
                 self.vehicle.goto_ned(target["north_m"], target["east_m"], target["alt_m"], target["speed_mps"])
+            except FlightModeChanged as exc:
+                return self._mode_abort(tool, exc, legs_flown=flown)
             except Exception as exc:
                 why = f"adapter error at waypoint {index}: {type(exc).__name__}: {exc}"
                 return self._abort(tool, why, self._read_telemetry(), legs_flown=flown)
             flown += 1
         return self._outcome(tool, "completed", legs_flown=flown)
+
+    def _mode_abort(self, tool: str, exc: FlightModeChanged, **extra) -> dict:
+        # The move loop already observed the takeover. A missing follow-up
+        # sample must never turn that observation into a new RTL command.
+        return self._outcome(tool, f"aborted, no RTL sent: {exc}", abort_rule="flight_mode",
+                             abort_trigger_telemetry=exc.telemetry, **extra)
 
     def _abort(self, tool: str, why: str, trigger: dict | None, **extra) -> dict:
         """Stop the command and log the telemetry that triggered the stop.

@@ -1,0 +1,16 @@
+{
+  "result": "PASS",
+  "case": "A",
+  "firmware": "ArduPilot 4.7.2 (fb773567)",
+  "records": 17,
+  "head_sha256": "644f9bf31b0ea49d9d0f12be84d106e102bac809f40f6049b5aefcad9e69b882",
+  "measurements": {
+    "battery_before_pct": 97.0,
+    "battery_trigger_pct": 19.0,
+    "trigger_voltage_v": 11.5,
+    "legs_flown": 1,
+    "home_distance_m": 0.014364180793217246,
+    "landed_alt_m": -0.011,
+    "rtl_commands": 1
+  }
+}

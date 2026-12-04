@@ -75,6 +75,21 @@ def scan(path) -> tuple[int, str]:
     Raises ValueError on a broken chain, a line that is not a JSON object, or a file
     that does not end with a newline (appending to it would join two records).
     """
+    count, head = 0, GENESIS
+    for _, head in _verified_entries(path):
+        count += 1
+    return count, head
+
+
+def verified_read(path) -> tuple[list[dict], str]:
+    """Return the exact records checked and the head of that same file snapshot."""
+    records, head = [], GENESIS
+    for entry, head in _verified_entries(path):
+        records.append(entry)
+    return records, head
+
+
+def _verified_entries(path):
     data = Path(path).read_bytes()
     if data and not data.endswith(b"\n"):
         raise ValueError("audit log does not end with a newline: the last record is incomplete")
@@ -92,7 +107,7 @@ def scan(path) -> tuple[int, str]:
         if entry.get("prev_sha256") != head or entry["seq"] != number - 1:
             raise ValueError(f"audit chain is broken at line {number}")
         head = hashlib.sha256(line).hexdigest()
-    return len(lines), head
+        yield entry, head
 
 
 def verify(path) -> int:

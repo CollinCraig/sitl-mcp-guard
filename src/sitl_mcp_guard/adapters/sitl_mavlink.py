@@ -17,7 +17,7 @@ os.environ.setdefault("MAVLINK20", "1")  # must be set before pymavlink is impor
 
 from pymavlink import mavutil  # noqa: E402
 
-from sitl_mcp_guard.adapters import require_loopback_url  # noqa: E402
+from sitl_mcp_guard.adapters import FlightModeChanged, require_loopback_url  # noqa: E402
 from sitl_mcp_guard.safety_gate import SafetyPolicy, evaluate  # noqa: E402
 
 mavlink = mavutil.mavlink
@@ -78,6 +78,8 @@ class SitlMavlinkVehicle:
             "north_m": north,
             "east_m": east,
             "alt_m": position.relative_alt / 1000.0 if position else None,
+            "boot_ms": position.time_boot_ms if position else None,
+            "voltage_v": status.voltage_battery / 1000.0 if status and status.voltage_battery != 65535 else None,
             "battery_pct": float(status.battery_remaining) if status and status.battery_remaining >= 0 else None,
             "ekf_ok": bool(ekf and ekf.flags & EKF_REQUIRED == EKF_REQUIRED and not ekf.flags & EKF_BAD),
             "gps_fix": gps.fix_type if gps else None,
@@ -202,7 +204,12 @@ class SitlMavlinkVehicle:
         if not heartbeat.base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED:
             raise RuntimeError("vehicle disarmed during the move")
         if heartbeat.custom_mode != self.master.mode_mapping()["GUIDED"]:
-            raise RuntimeError(f"vehicle left GUIDED during the move, now in {mavutil.mode_string_v10(heartbeat)}")
+            mode = mavutil.mode_string_v10(heartbeat)
+            north, east = self._north_east(position.lat, position.lon)
+            raise FlightModeChanged(mode, {
+                "mode": mode, "armed": True, "north_m": north, "east_m": east,
+                "alt_m": position.relative_alt / 1000.0, "boot_ms": position.time_boot_ms,
+            })
         return (*self._north_east(position.lat, position.lon), position.relative_alt / 1000.0)
 
     def _north_east(self, lat: int, lon: int) -> tuple[float, float]:

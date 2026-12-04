@@ -113,11 +113,12 @@ python -m sitl_mcp_guard.server --backend sitl --connect udpin:127.0.0.1:14550 -
 | Check | Result | How to run it |
 |---|---|---|
 | Unit tests for the gate | 383 passed | `python -m pytest tests/test_safety_gate.py` |
-| End-to-end MCP tests on the fake vehicle | 139 passed | `python -m pytest tests/test_mcp_offline.py` |
+| End-to-end MCP tests on the fake vehicle | 141 passed | `python -m pytest tests/test_mcp_offline.py` |
 | SITL adapter tests on a fake MAVLink link | 63 passed | `python -m pytest tests/test_sitl_mavlink_offline.py` |
-| All tests | 585 passed | `python -m pytest` |
+| Diagnostics and fault evidence replay | 20 passed | `python -m pytest tests/test_diagnostics.py tests/test_fault_scenarios.py` |
+| All tests | 607 passed | `python -m pytest` |
 | Mutation check | 80 of 80 mutants caught | `python scripts/mutation_check.py` |
-| Real ArduPilot SITL smoke test | PASS, 14 of 14 checks on this version's code (recorded runs below) | `bash scripts/run_sitl_smoke.sh OUT_DIR` |
+| Real ArduPilot SITL smoke test | PASS, 14 of 14 checks on commit `45c1055` (recorded runs below) | `bash scripts/run_sitl_smoke.sh OUT_DIR` |
 
 The mutation check weakens or removes one safety check at a time in a temporary copy of the gate (limit off, limit loosened, type check off, policy check skipped, catch-all turned into an allow, and so on) and requires the gate's unit tests to fail for each one.
 
@@ -130,11 +131,31 @@ Recorded runs, all on 2026-12-04 against ArduPilot 4.7.2 (fb773567) Copter SITL:
 | [evidence/sitl-smoke-try1-speed-bug/](evidence/sitl-smoke-try1-speed-bug/) | first version | FAIL, 11 of 12 checks: 5.54 m/s measured on a leg commanded at 3 m/s |
 | [evidence/sitl-smoke-2026-12-04/](evidence/sitl-smoke-2026-12-04/) | first version with the speed fix | PASS, 12 of 12 checks: 3.08 m/s measured |
 | [evidence/sitl-smoke-2026-12-04-review-fixes/](evidence/sitl-smoke-2026-12-04-review-fixes/) | the version after the first round of review fixes | PASS, 14 of 14 checks: 3.1 m/s measured, both grid legs gated and flown, RTL confirmed in flight |
-| [evidence/sitl-smoke-2026-12-04-final/](evidence/sitl-smoke-2026-12-04-final/) | this version's code (commit `45c1055`, after both review rounds) | PASS, 14 of 14 checks: 3.1 m/s measured, both grid legs gated and flown, RTL confirmed in flight |
+| [evidence/sitl-smoke-2026-12-04-final/](evidence/sitl-smoke-2026-12-04-final/) | commit `45c1055`, after both review rounds | PASS, 14 of 14 checks: 3.1 m/s measured, both grid legs gated and flown, RTL confirmed in flight |
 
 The first run found a real adapter bug. Copter's guided mode resets its speed limit when the first position target arrives after a takeoff, so a speed sent before the target was discarded. The adapter now sends the speed after the target. The gate was right in both runs, and only the simulator could show the bug. The first two transcripts were recorded before the review fixes: their RTL outcome reads `completed`, and they have no `leg` records.
 
-The last run was made after the second review round, on the code of commit `45c1055`. It runs the adapter changes from that round on the real simulator along their normal path: the last gate check before a goto is transmitted, the fence check after arming, the disarm and mode monitoring inside the takeoff and goto wait loops, and the deadline guards. Their failure paths (a failsafe or a disarm during a move, a vehicle outside the fence after arming, a link that never goes quiet) did not occur in that flight and are covered by the offline adapter tests. No code changed after that run. The commit that added its transcript changed only this README and `evidence/`.
+The last run was made after the second review round, on the code of commit `45c1055`. It runs the adapter changes from that round on the real simulator along their normal path: the last gate check before a goto is transmitted, the fence check after arming, the disarm and mode monitoring inside the takeoff and goto wait loops, and the deadline guards. Their failure paths (a failsafe or a disarm during a move, a vehicle outside the fence after arming, a link that never goes quiet) did not occur in that flight and are covered by the offline adapter tests. The commit that added its transcript changed only this README and `evidence/`.
+
+## Live fault scenarios
+
+The [three flight audits](evidence/sitl-fault-scenarios-2026-12-04/) record Copter 4.7.2 (`fb773567`). Each run starts a fresh simulator in a loopback-only network namespace under Linux or WSL. The runner calls the same Guard and MAVLink adapter used by the MCP tools. A second MAVLink link injects the fault and observes the aircraft. The audit includes messages written to the guard's socket.
+
+| Case | Injection and observed response |
+|---|---|
+| [A. Low charge](evidence/sitl-fault-scenarios-2026-12-04/A/) | After the adapter reached the first waypoint, the injector stepped the pack to 11.5 V and set the analog monitor's charge estimate to 20%. Leg 2 saw 19%, denied with `battery_floor`, and the guard transmitted one RTL command. Copter disarmed 0.0144 m from home. |
+| [B. Pilot takeover](evidence/sitl-fault-scenarios-2026-12-04/B/) | During leg 1 the simulated pilot selected LOITER with a centered throttle stick. The move stopped with `flight_mode`. Five samples over 4.0 s of vehicle time showed armed LOITER at 9.991 to 9.997 m. The guard sent zero further messages. |
+| [C. GPS loss](evidence/sitl-fault-scenarios-2026-12-04/C/) | In a hover, `SIM_GPS1_ENABLE=0` took the fix from 6 to 1. The next goto was denied with `gps_fix` while EKF still reported healthy. The guard sent zero position targets. |
+
+Run all three with a built Copter 4.7.2 checkout and the package dependencies installed in `~/sitl-mcp-guard.venv`. Append `A`, `B` or `C` to run one case. Each case requires a new output subdirectory.
+
+```sh
+ARDUPILOT_DIR=~/src/ardupilot bash scripts/run_sitl_fault_scenarios.sh /tmp/guard-flights
+python -m sitl_mcp_guard.diagnostics /tmp/guard-flights/B/audit.jsonl
+python -m sitl_mcp_guard.diagnostics /tmp/guard-flights/C/audit.jsonl --triage-json /tmp/gps-packet.json
+```
+
+Diagnostics verifies the chain before printing the timeline. The summary beside each recorded audit pins its final hash and record count. Older audits support the timeline. Packet export uses boot-timed telemetry, omits scenario labels, and writes a new file for the `sitl-log-triage` model evaluator. The packet identifies its audit head and leaves the DataFlash hash null. Samples cover decision points and recorded observations. They cannot establish an onset between samples.
 
 ## Limits
 

@@ -139,8 +139,8 @@ class FakeLink:
     def _state(self):
         messages = [
             self._heartbeat(),
-            Message("GLOBAL_POSITION_INT", lat=self.lat, lon=self.lon, relative_alt=self.relative_alt_mm, vx=300, vy=0),
-            Message("SYS_STATUS", battery_remaining=self.battery),
+            Message("GLOBAL_POSITION_INT", time_boot_ms=12345, lat=self.lat, lon=self.lon, relative_alt=self.relative_alt_mm, vx=300, vy=0),
+            Message("SYS_STATUS", battery_remaining=self.battery, voltage_battery=12400),
             Message("EKF_STATUS_REPORT", flags=self.ekf_flags),
             Message("GPS_RAW_INT", fix_type=self.fix_type),
         ]
@@ -222,7 +222,7 @@ def test_healthy_telemetry_passes_the_gate(vehicle):
     assert state == {
         "north_m": 0.0, "east_m": 0.0, "alt_m": 0.0, "battery_pct": 100.0, "ekf_ok": True, "gps_fix": 6,
         "armed": False, "mode": "STABILIZE", "firmware": "ArduPilot 4.7.2 (fb773567)",
-        "max_goto_ground_speed_mps": 0.0, "age_s": state["age_s"],
+        "max_goto_ground_speed_mps": 0.0, "age_s": state["age_s"], "boot_ms": 12345, "voltage_v": 12.4,
     }
     assert 0 <= state["age_s"] < 0.1
     assert evaluate({"type": "takeoff", "alt_m": 10.0}, state).allowed is True

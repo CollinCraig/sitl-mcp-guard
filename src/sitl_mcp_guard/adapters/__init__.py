@@ -8,6 +8,14 @@ from typing import Protocol
 _LOOPBACK_URL = re.compile(r"(tcp|tcpin|udp|udpin|udpout):(127\.0\.0\.1|localhost):([0-9]{1,5})")
 
 
+class FlightModeChanged(RuntimeError):
+    """The move loop received an armed heartbeat outside GUIDED."""
+
+    def __init__(self, mode: str, telemetry: dict):
+        super().__init__(f"vehicle left GUIDED during the move, now in {mode}")
+        self.telemetry = telemetry
+
+
 class Vehicle(Protocol):
     """What the guard needs from a vehicle. takeoff and goto_ned block until done or raise.
 
