@@ -38,7 +38,9 @@ def test_battery_requires_denial_rtl_and_landing(defect):
         next(r for r in rows if r.get("rule") == "battery_floor")["telemetry"]["battery_pct"] = 50
     else:
         rows.append(next(r for r in rows if r.get("message", {}).get("mavpackettype") == scenarios.TARGET))
-    with pytest.raises(ValueError):
+    expected = {"no rtl": "RTL and disarmed", "far from home": "RTL and disarmed",
+                "healthy trigger": "leg 2 was not denied", "leg 2 sent": "grid or first-leg"}
+    with pytest.raises(ValueError, match=expected[defect]):
         scenarios.check_flight("A", rows)
 
 
@@ -53,7 +55,9 @@ def test_takeover_requires_sustained_airborne_loiter_and_silent_guard(defect):
         rows[-1]["telemetry"]["alt_m"] = 0
     else:
         next(r for r in rows if "abort_rule" in r)["abort_rule"] = "adapter_error"
-    with pytest.raises(ValueError):
+    expected = {"override": "guard transmitted", "no hold": "guard transmitted",
+                "descended": "guard transmitted", "wrong rule": "missing mid-leg pilot abort"}
+    with pytest.raises(ValueError, match=expected[defect]):
         scenarios.check_flight("B", rows)
 
 
@@ -66,5 +70,7 @@ def test_gps_denial_requires_trigger_and_no_move(defect):
         rows[-1]["telemetry"]["gps_fix"] = 6
     else:
         rows[-1]["rule"] = "flight_mode"
-    with pytest.raises(ValueError):
+    expected = {"target": "denied move executed", "healthy GPS": "missing fresh GPS loss",
+                "wrong rule": "move was not denied"}
+    with pytest.raises(ValueError, match=expected[defect]):
         scenarios.check_flight("C", rows)

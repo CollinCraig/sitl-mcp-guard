@@ -69,7 +69,7 @@ Design points:
 | `propose_inspection_grid(waypoints, speed_mps=2.0)` | yes | fly a list of `{north_m, east_m, alt_m}` in order |
 | `trigger_rtl()` | always allowed | switch to RTL mode |
 
-A gated tool answers `{"verdict": "ALLOW" | "DENY", "rule": ..., "reason": ...}` and, when allowed, an `outcome` (a grid also reports `legs_flown`).
+A gated tool answers `{"verdict": "ALLOW" | "DENY", "rule": ..., "reason": ...}` and, when allowed, an `outcome` (a grid also reports `legs_flown`). If an armed heartbeat shows that the vehicle left GUIDED during a move, the reply includes `abort_rule="flight_mode"` and an outcome naming the observed mode. The audit stores the triggering mode, armed state, position and boot time. A separate telemetry read records the state after the abort.
 
 - Top-level numeric arguments (`alt_m`, `north_m`, `east_m`, `speed_mps`) must be JSON numbers. `true`, `false` and strings such as `"12"` are refused by the tool schema: the call returns an MCP error, no tool runs, and the audit log records a DENY with rule `rejected_before_gate`. The objects inside `waypoints` are not typed by the schema. A bad value there reaches the gate and is denied as `non_finite`, with a normal DENY answer.
 - `trigger_rtl` answers `"outcome": "rtl_mode_confirmed"` as soon as the vehicle reports RTL mode. It does not wait for the landing. On SITL, poll `get_telemetry` until `armed` is `false`. The fake backend does not move by itself: polling changes nothing there, and a test finishes the return by calling `FakeVehicle.complete_rtl()` directly in Python.
@@ -139,11 +139,11 @@ The last run was made after the second review round, on the code of commit `45c1
 
 ## Live fault scenarios
 
-The [three flight audits](evidence/sitl-fault-scenarios-2026-12-04/) record Copter 4.7.2 (`fb773567`). Each run starts a fresh simulator in a loopback-only network namespace under Linux or WSL. The runner calls the same Guard and MAVLink adapter used by the MCP tools. A second MAVLink link injects the fault and observes the aircraft. The audit includes messages written to the guard's socket.
+The [three flight audits](evidence/sitl-fault-scenarios-2026-12-04/) record Copter 4.7.2 (`fb773567`). Each run starts a fresh simulator in a loopback-only network namespace under Linux or WSL. The runner calls the same Guard and MAVLink adapter used by the MCP tools. A second MAVLink link injects the fault and observes the aircraft. After connection setup, the audit records each message written to the guard's socket.
 
 | Case | Injection and observed response |
 |---|---|
-| [A. Low charge](evidence/sitl-fault-scenarios-2026-12-04/A/) | After the adapter reached the first waypoint, the injector stepped the pack to 11.5 V and set the analog monitor's charge estimate to 20%. Leg 2 saw 19%, denied with `battery_floor`, and the guard transmitted one RTL command. Copter disarmed 0.0144 m from home. |
+| [A. Low charge](evidence/sitl-fault-scenarios-2026-12-04/A/) | A runner hook waits for the adapter to finish leg 1 and pauses its return to the grid loop. The injector stepped the pack to 11.5 V and set the analog monitor's charge estimate to 20%. Leg 2 saw 19%, denied with `battery_floor`, and the guard transmitted one RTL command. Copter disarmed within 2 cm of home on the reported position. |
 | [B. Pilot takeover](evidence/sitl-fault-scenarios-2026-12-04/B/) | During leg 1 the simulated pilot selected LOITER with a centered throttle stick. The move stopped with `flight_mode`. Five samples over 4.0 s of vehicle time showed armed LOITER at 9.991 to 9.997 m. The guard sent zero further messages. |
 | [C. GPS loss](evidence/sitl-fault-scenarios-2026-12-04/C/) | In a hover, `SIM_GPS1_ENABLE=0` took the fix from 6 to 1. The next goto was denied with `gps_fix` while EKF still reported healthy. The guard sent zero position targets. |
 

@@ -72,6 +72,8 @@ def triage_packet(rows, head, started):
             state = row.get(field)
             if isinstance(state, dict) and type(state.get("boot_ms")) is int:
                 samples.append(tuple(state.get(k) for k in channels))
+    # A leg denial and its outcome can reference the same measured sample.
+    samples = list(dict.fromkeys(samples))
     if not samples:
         raise ValueError("triage export needs samples with vehicle boot time")
     prompt = ("Diagnose these sparse Copter telemetry samples. Report first observed onset in seconds since boot. "

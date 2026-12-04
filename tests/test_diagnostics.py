@@ -12,13 +12,15 @@ def test_verified_timeline_distinguishes_trigger_recheck_and_outcome(tmp_path, c
     log.append({"event": "proposal", "tool": "grid", "proposal": {"type": "inspection_grid"},
                 "verdict": "ALLOW", "rule": "ok", "reason": "ok",
                 "telemetry": {"battery_pct": 98, "mode": "GUIDED", "boot_ms": 2000}})
+    log.append({"event": "observation", "label": "monitor",
+                "telemetry": {"battery_pct": 98, "mode": "GUIDED", "boot_ms": 2000}})
     log.append({"event": "outcome", "tool": "grid", "status": "aborted", "legs_flown": 1,
                 "abort_trigger_telemetry": {"battery_pct": 19, "boot_ms": 5000},
                 "abort_recheck_telemetry": None, "telemetry": {"mode": "RTL", "boot_ms": 6000}})
     dest = tmp_path / "packet.json"
     assert diagnostics.main([str(path), "--triage-json", str(dest)]) == 0
     text = capsys.readouterr().out
-    assert "Verified 2 records" in text and "grid ALLOW ok" in text
+    assert "Verified 3 records" in text and "grid ALLOW ok" in text
     assert "abort_trigger_telemetry battery_pct=98->19" in text
     assert "abort_recheck_telemetry unavailable" in text
     assert 'mode="RTL"' in text and "legs_flown=1" in text
@@ -26,6 +28,7 @@ def test_verified_timeline_distinguishes_trigger_recheck_and_outcome(tmp_path, c
     assert packet["audit_head_sha256"] == audit.scan(path)[1]
     assert packet["input_sha256"] == hashlib.sha256(packet["prompt"].encode()).hexdigest()
     assert packet["bin_sha256"] is None and packet["preprocess_s"] >= 0
+    assert packet["prompt"].count("[2000,") == 1
     assert "5000" in packet["prompt"] and "inspection_grid" not in packet["prompt"]
     assert "abort_trigger_telemetry" not in packet["prompt"]
 
