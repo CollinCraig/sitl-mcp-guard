@@ -117,7 +117,7 @@ python -m sitl_mcp_guard.server --backend sitl --connect udpin:127.0.0.1:14550 -
 | SITL adapter tests on a fake MAVLink link | 63 passed | `python -m pytest tests/test_sitl_mavlink_offline.py` |
 | All tests | 585 passed | `python -m pytest` |
 | Mutation check | 80 of 80 mutants caught | `python scripts/mutation_check.py` |
-| Real ArduPilot SITL smoke test | recorded runs below | `bash scripts/run_sitl_smoke.sh OUT_DIR` |
+| Real ArduPilot SITL smoke test | PASS, 14 of 14 checks on this version's code (recorded runs below) | `bash scripts/run_sitl_smoke.sh OUT_DIR` |
 
 The mutation check weakens or removes one safety check at a time in a temporary copy of the gate (limit off, limit loosened, type check off, policy check skipped, catch-all turned into an allow, and so on) and requires the gate's unit tests to fail for each one.
 
@@ -130,10 +130,11 @@ Recorded runs, all on 2026-12-04 against ArduPilot 4.7.2 (fb773567) Copter SITL:
 | [evidence/sitl-smoke-try1-speed-bug/](evidence/sitl-smoke-try1-speed-bug/) | first version | FAIL, 11 of 12 checks: 5.54 m/s measured on a leg commanded at 3 m/s |
 | [evidence/sitl-smoke-2026-12-04/](evidence/sitl-smoke-2026-12-04/) | first version with the speed fix | PASS, 12 of 12 checks: 3.08 m/s measured |
 | [evidence/sitl-smoke-2026-12-04-review-fixes/](evidence/sitl-smoke-2026-12-04-review-fixes/) | the version after the first round of review fixes | PASS, 14 of 14 checks: 3.1 m/s measured, both grid legs gated and flown, RTL confirmed in flight |
+| [evidence/sitl-smoke-2026-12-04-final/](evidence/sitl-smoke-2026-12-04-final/) | this version's code (commit `45c1055`, after both review rounds) | PASS, 14 of 14 checks: 3.1 m/s measured, both grid legs gated and flown, RTL confirmed in flight |
 
 The first run found a real adapter bug. Copter's guided mode resets its speed limit when the first position target arrives after a takeoff, so a speed sent before the target was discarded. The adapter now sends the speed after the target. The gate was right in both runs, and only the simulator could show the bug. The first two transcripts were recorded before the review fixes: their RTL outcome reads `completed`, and they have no `leg` records.
 
-The closing patch after the second review round changed the adapter again (a last gate check before a goto is transmitted, a fence check after arming, disarm and mode monitoring inside the takeoff and goto wait loops, deadline guards). That patch is verified by the offline tests only. It has not been run on SITL, so no transcript above covers it.
+The last run was made after the second review round, on the code of commit `45c1055`. It runs the adapter changes from that round on the real simulator along their normal path: the last gate check before a goto is transmitted, the fence check after arming, the disarm and mode monitoring inside the takeoff and goto wait loops, and the deadline guards. Their failure paths (a failsafe or a disarm during a move, a vehicle outside the fence after arming, a link that never goes quiet) did not occur in that flight and are covered by the offline adapter tests. No code changed after that run. The commit that added its transcript changed only this README and `evidence/`.
 
 ## Limits
 

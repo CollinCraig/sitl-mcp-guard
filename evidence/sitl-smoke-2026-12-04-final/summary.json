@@ -1,0 +1,90 @@
+{
+  "result": "PASS",
+  "started_utc": "2026-12-04T15:40:36+00:00",
+  "finished_utc": "2026-12-04T15:42:47+00:00",
+  "connect": "udpin:127.0.0.1:14550",
+  "policy": {
+    "max_radius_m": 50.0,
+    "min_alt_m": 2.0,
+    "max_alt_m": 30.0,
+    "min_speed_mps": 0.1,
+    "max_speed_mps": 5.0,
+    "max_step_m": 40.0,
+    "max_waypoints": 20,
+    "min_battery_pct": 25.0,
+    "min_gps_fix": 3,
+    "max_telemetry_age_s": 2.0
+  },
+  "checks": [
+    {
+      "check": "vehicle is healthy before flight",
+      "passed": true,
+      "detail": "ekf_ok=True gps_fix=6 battery=100.0% mode=STABILIZE"
+    },
+    {
+      "check": "takeoff is allowed and flown",
+      "passed": true,
+      "detail": "answer={'verdict': 'ALLOW', 'rule': 'ok', 'reason': 'all checks passed', 'outcome': 'completed'} alt_m=9.954"
+    },
+    {
+      "check": "2-point inspection is allowed and both legs are flown",
+      "passed": true,
+      "detail": "answer={'verdict': 'ALLOW', 'rule': 'ok', 'reason': 'all checks passed', 'outcome': 'completed', 'legs_flown': 2} final position is 0.14 m from the last waypoint"
+    },
+    {
+      "check": "measured ground speed stayed near the commanded speed",
+      "passed": true,
+      "detail": "max ground speed 3.1 m/s, commanded 3.0 m/s, policy cap 5.0 m/s"
+    },
+    {
+      "check": "200 m goto is denied by the geofence and the vehicle holds position",
+      "passed": true,
+      "detail": "answer={'verdict': 'DENY', 'rule': 'geofence', 'reason': 'target is 200.0 m from home, outside the fence'} moved 0.11 m in 3 s, mode=GUIDED"
+    },
+    {
+      "check": "grid with a bad second waypoint is denied as a whole and nothing is flown",
+      "passed": true,
+      "detail": "answer={'verdict': 'DENY', 'rule': 'altitude_bounds', 'reason': 'waypoint 1 alt 80.0 m is outside [2.0, 30.0] m'} moved 0.11 m since the last allowed command"
+    },
+    {
+      "check": "RTL is allowed and returns once RTL mode is confirmed, while the vehicle is still flying",
+      "passed": true,
+      "detail": "answer={'verdict': 'ALLOW', 'rule': 'ok', 'reason': 'all checks passed', 'outcome': 'rtl_mode_confirmed'} mode=RTL armed=True alt_m=13.809"
+    },
+    {
+      "check": "a goto during RTL is denied by the flight mode rule",
+      "passed": true,
+      "detail": "answer={'verdict': 'DENY', 'rule': 'flight_mode', 'reason': \"goto_ned needs GUIDED mode, vehicle is in 'RTL'\"}"
+    },
+    {
+      "check": "vehicle landed at home and disarmed",
+      "passed": true,
+      "detail": "0.03 m from home, alt_m=0.001, mode=RTL"
+    },
+    {
+      "check": "audit log lists every proposal with its verdict",
+      "passed": true,
+      "detail": "[('propose_takeoff', 'ALLOW', 'ok'), ('propose_inspection_grid', 'ALLOW', 'ok'), ('propose_goto_ned', 'DENY', 'geofence'), ('propose_inspection_grid', 'DENY', 'altitude_bounds'), ('trigger_rtl', 'ALLOW', 'ok'), ('propose_goto_ned', 'DENY', 'flight_mode')]"
+    },
+    {
+      "check": "audit log has one outcome per allowed command",
+      "passed": true,
+      "detail": "['completed', 'completed', 'rtl_mode_confirmed']"
+    },
+    {
+      "check": "audit log shows each grid leg gated on fresh telemetry before it was flown",
+      "passed": true,
+      "detail": "legs=[(0, 'ALLOW', 15.0, 0.0), (1, 'ALLOW', 15.0, 15.0)]"
+    },
+    {
+      "check": "every audit record carries a telemetry snapshot",
+      "passed": true,
+      "detail": "11 records"
+    },
+    {
+      "check": "audit hash chain verifies",
+      "passed": true,
+      "detail": "11 records"
+    }
+  ]
+}
