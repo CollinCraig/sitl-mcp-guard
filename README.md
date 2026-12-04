@@ -1,8 +1,8 @@
 # sitl-mcp-guard
 
-An MCP server that lets an AI agent fly a simulated ArduPilot copter, with a deterministic safety gate between the agent and the vehicle.
+An MCP server for ArduPilot Copter SITL, built on `pymavlink`. A pure, 182-line Python bounds check (`safety_gate.py`) sits in front of the MAVLink adapter. An offline fake vehicle keeps the tests fast, and every gated call and its verdict go to a hash-chained JSONL log.
 
-The agent never sends a flight command. It sends a proposal. A small, pure Python function checks the proposal against explicit limits and the current telemetry, and only an approved, rebuilt command reaches the vehicle adapter. Every proposal and verdict is written to an audit log.
+Running it against real SITL found a bug the fake vehicle could not show. Copter's `GUIDED` mode resets its speed limit on the first position target after takeoff, so a leg commanded at 3.0 m/s was measured at 5.54 m/s. The adapter now sends the speed after the target (3.08 m/s measured), and the failing run is kept in `evidence/`.
 
 **Scope:** ArduPilot Copter SITL (the simulator) and an offline fake vehicle. Nothing here has flown on physical hardware, and it is not a substitute for the autopilot's own failsafes and fence. It is a prototype.
 
@@ -31,7 +31,7 @@ Positions are metres from home: `north_m`, `east_m`, and `alt_m` as height above
 
 | Rule name | Denies when | Default |
 |---|---|---|
-| `geofence` | a target is farther from home than the limit (a circle, like ArduPilot's `FENCE_RADIUS`), or a takeoff is proposed while the vehicle itself sits outside the fence | 50 m |
+| `geofence` | a target is farther from home than the limit (a circle, like ArduPilot's `FENCE_RADIUS`), or a takeoff is requested while the vehicle itself sits outside the fence | 50 m |
 | `altitude_bounds` | commanded height is outside the band | 2 m to 30 m |
 | `speed_cap` | speed is below `min_speed_mps` (so zero, negative and values like `1e-320` are out) or over `max_speed_mps` | 0.1 to 5 m/s |
 | `step_distance` | one leg, measured from the previous point, is too long | 40 m |
@@ -77,7 +77,7 @@ A gated tool answers `{"verdict": "ALLOW" | "DENY", "rule": ..., "reason": ...}`
 
 ## Audit log
 
-`audit.jsonl` is append-only, one JSON object per line. A `proposal` record holds the proposal as received, the verdict, the rule, the sanitized command and the telemetry snapshot the gate saw. A `leg` record holds the same for each grid leg. An `outcome` record holds the result, the telemetry afterwards and, for an abort, `abort_trigger_telemetry`.
+`audit.jsonl` is append-only, one JSON object per line. A `proposal` record holds the tool arguments as received, the verdict, the rule, the sanitized command and the telemetry snapshot the gate saw. A `leg` record holds the same for each grid leg. An `outcome` record holds the result, the telemetry afterwards and, for an abort, `abort_trigger_telemetry`.
 
 Each line stores the SHA-256 of the previous line, so an edited, removed or reordered line is found by the verifier:
 
