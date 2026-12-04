@@ -19,6 +19,7 @@ class SafetyPolicy:
     max_radius_m: float = 50.0  # geofence: horizontal distance from home
     min_alt_m: float = 2.0  # lowest height an agent may command
     max_alt_m: float = 30.0
+    min_speed_mps: float = 0.1  # slower than this is refused: a move must finish in bounded time
     max_speed_mps: float = 5.0
     max_step_m: float = 40.0  # longest single leg, measured from the previous point
     max_waypoints: int = 20
@@ -36,6 +37,11 @@ class GateDecision:
 
 
 _COMMAND_TYPES = ("rtl", "takeoff", "goto_ned", "inspection_grid", "continue_mission")
+_MAX_GPS_FIX = 8  # highest MAVLink GPS_FIX_TYPE (PPP)
+_POLICY_FLOATS = (
+    "max_radius_m", "min_alt_m", "max_alt_m", "min_speed_mps", "max_speed_mps", "max_step_m",
+    "min_battery_pct", "max_telemetry_age_s",
+)  # fmt: skip
 
 
 class _Denied(Exception):
@@ -61,17 +67,21 @@ def _check(cmd, telemetry, policy: SafetyPolicy) -> dict:
     kind = cmd.get("type")
     _require(kind in _COMMAND_TYPES, "malformed_command", f"unknown command type {kind!r}")
     if kind == "rtl":
-        return {"type": "rtl"}  # escape hatch: allowed with any telemetry, even none
+        return {"type": "rtl"}  # escape hatch: allowed with any telemetry and any policy
 
+    _check_policy(policy)
     here = _check_health(telemetry, policy)
     if kind == "takeoff":
         _require(telemetry["armed"] is False, "armed_state", "takeoff is only allowed while disarmed")
+        _require(math.hypot(here[0], here[1]) <= policy.max_radius_m, "geofence", "vehicle is outside the fence")
         alt = _finite(cmd.get("alt_m"), "alt_m")
         _check_altitude(alt, policy, "takeoff")
         return {"type": "takeoff", "alt_m": alt}
 
     _require(telemetry["armed"] is True, "armed_state", f"{kind} needs an armed vehicle")
-    if kind == "continue_mission":  # asked by the executor between legs: health and armed only
+    mode = telemetry.get("mode")
+    _require(mode == "GUIDED", "flight_mode", f"{kind} needs GUIDED mode, vehicle is in {mode!r}")
+    if kind == "continue_mission":  # asked by the executor between legs: health, armed and mode only
         return {"type": "continue_mission"}
     if kind == "goto_ned":
         speed = _check_speed(cmd.get("speed_mps"), policy)
@@ -104,6 +114,30 @@ def _finite(value, name: str, rule: str = "non_finite") -> float:
     return float(value)
 
 
+def policy_problem(policy) -> str | None:
+    """Return why a policy is unusable, or None. For callers that want to fail fast at startup."""
+    try:
+        _check_policy(policy)
+    except _Denied as denied:
+        return denied.reason
+    return None
+
+
+def _check_policy(policy) -> None:
+    """Fail closed on a policy that is not finite, positive where it must be, and self-consistent."""
+    _require(isinstance(policy, SafetyPolicy), "invalid_policy", "policy must be a SafetyPolicy")
+    for name in _POLICY_FLOATS:
+        _finite(getattr(policy, name), f"policy {name}", "invalid_policy")
+    whole = type(policy.max_waypoints) is int and type(policy.min_gps_fix) is int  # bool is not accepted
+    _require(whole, "invalid_policy", "policy max_waypoints and min_gps_fix must be integers")
+    maxima = (policy.max_radius_m, policy.max_alt_m, policy.max_step_m, policy.max_telemetry_age_s, policy.max_waypoints)
+    _require(min(maxima) > 0, "invalid_policy", "policy maxima must be greater than zero")
+    _require(0 < policy.min_speed_mps <= policy.max_speed_mps, "invalid_policy", "policy speed range is not valid")
+    _require(policy.min_alt_m <= policy.max_alt_m, "invalid_policy", "policy min_alt_m is above max_alt_m")
+    _require(0 <= policy.min_battery_pct <= 100, "invalid_policy", "policy min_battery_pct is not in [0, 100]")
+    _require(0 <= policy.min_gps_fix <= _MAX_GPS_FIX, "invalid_policy", "policy min_gps_fix is not in [0, 8]")
+
+
 def _check_health(telemetry, policy: SafetyPolicy) -> tuple[float, float, float]:
     """Fail closed on telemetry: every field must be present, well typed, fresh and healthy."""
     _require(isinstance(telemetry, dict), "telemetry_missing", "no telemetry")
@@ -116,8 +150,10 @@ def _check_health(telemetry, policy: SafetyPolicy) -> tuple[float, float, float]
     _require(telemetry.get("ekf_ok") is True, "ekf_unhealthy", "EKF does not report a healthy position estimate")
     fix = telemetry.get("gps_fix")
     is_fix = isinstance(fix, int) and not isinstance(fix, bool)
-    _require(is_fix and fix >= policy.min_gps_fix, "gps_fix", f"GPS fix type {fix!r} is below {policy.min_gps_fix}")
-    _require(battery >= policy.min_battery_pct, "battery_floor", f"battery {battery}% is below the floor")
+    in_range = is_fix and policy.min_gps_fix <= fix <= _MAX_GPS_FIX
+    _require(in_range, "gps_fix", f"GPS fix type {fix!r} is not in [{policy.min_gps_fix}, {_MAX_GPS_FIX}]")
+    charged = policy.min_battery_pct <= battery <= 100.0
+    _require(charged, "battery_floor", f"battery {battery}% is not in [{policy.min_battery_pct}, 100]")
     return north, east, alt
 
 
@@ -128,7 +164,8 @@ def _check_altitude(alt: float, policy: SafetyPolicy, label: str) -> None:
 
 def _check_speed(value, policy: SafetyPolicy) -> float:
     speed = _finite(value, "speed_mps")
-    _require(0 < speed <= policy.max_speed_mps, "speed_cap", f"speed {speed} m/s is not in (0, {policy.max_speed_mps}]")
+    in_range = policy.min_speed_mps <= speed <= policy.max_speed_mps
+    _require(in_range, "speed_cap", f"speed {speed} m/s is not in [{policy.min_speed_mps}, {policy.max_speed_mps}]")
     return speed
 
 

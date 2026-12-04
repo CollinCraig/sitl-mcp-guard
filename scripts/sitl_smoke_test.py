@@ -4,8 +4,8 @@ Flight: takeoff -> 2-point inspection -> denied 200 m goto -> denied grid -> RTL
 Each step is checked against live telemetry and, at the end, against the audit log.
 The exit code is 0 only when every check passed.
 
-SITL must already be running and sending MAVLink to --connect.
-scripts/run_sitl_smoke.sh starts SITL in a private network namespace and then runs this file.
+SITL must already be running and sending MAVLink to --connect (loopback only).
+bash scripts/run_sitl_smoke.sh OUT_DIR starts SITL in a private network namespace and then runs this file.
 """
 
 from __future__ import annotations
@@ -94,8 +94,9 @@ async def run(connect: str, out_dir: Path) -> int:
         state = await call("get_telemetry")
         last = (GRID[-1]["north_m"], GRID[-1]["east_m"], GRID[-1]["alt_m"])
         miss = math.dist(position(state), last)
-        check("2-point inspection is allowed and flown",
-              answer.get("verdict") == "ALLOW" and answer.get("outcome") == "completed" and miss <= 1.5,
+        check("2-point inspection is allowed and both legs are flown",
+              answer.get("verdict") == "ALLOW" and answer.get("outcome") == "completed"
+              and answer.get("legs_flown") == len(GRID) and miss <= 1.5,
               f"answer={answer} final position is {miss:.2f} m from the last waypoint")
         speed = state["max_goto_ground_speed_mps"]
         check("measured ground speed stayed near the commanded speed", 0.5 < speed <= GRID_SPEED_MPS * 1.2,
@@ -121,7 +122,14 @@ async def run(connect: str, out_dir: Path) -> int:
               f"answer={answer} moved {moved:.2f} m since the last allowed command")
 
         answer = await call("trigger_rtl")
-        check("RTL is allowed", answer.get("verdict") == "ALLOW" and answer.get("outcome") == "completed", f"answer={answer}")
+        state = await call("get_telemetry")
+        check("RTL is allowed and returns once RTL mode is confirmed, while the vehicle is still flying",
+              answer.get("verdict") == "ALLOW" and answer.get("outcome") == "rtl_mode_confirmed"
+              and state["mode"] == "RTL" and state["armed"] is True,
+              f"answer={answer} mode={state['mode']} armed={state['armed']} alt_m={state['alt_m']}")
+        answer = await call("propose_goto_ned", north_m=5.0, east_m=5.0, alt_m=10.0)
+        check("a goto during RTL is denied by the flight mode rule",
+              answer.get("verdict") == "DENY" and answer.get("rule") == "flight_mode", f"answer={answer}")
         state = await wait_for("landing and disarm", lambda s: s["armed"] is False, 240)
         home_miss = math.hypot(state["north_m"], state["east_m"])
         check("vehicle landed at home and disarmed", home_miss <= 2.0 and abs(state["alt_m"]) <= 1.0,
@@ -135,10 +143,18 @@ async def run(connect: str, out_dir: Path) -> int:
         ("propose_goto_ned", "DENY", "geofence"),
         ("propose_inspection_grid", "DENY", "altitude_bounds"),
         ("trigger_rtl", "ALLOW", "ok"),
+        ("propose_goto_ned", "DENY", "flight_mode"),
     ]
     check("audit log lists every proposal with its verdict", proposals == expected, f"{proposals}")
     outcomes = [r["status"] for r in records if r["event"] == "outcome"]
-    check("audit log has one completed outcome per allowed command", outcomes == ["completed"] * 3, f"{outcomes}")
+    check("audit log has one outcome per allowed command",
+          outcomes == ["completed", "completed", "rtl_mode_confirmed"], f"{outcomes}")
+    legs = [(r["index"], r["verdict"], r["sanitized_cmd"]["north_m"], r["sanitized_cmd"]["east_m"])
+            for r in records if r["event"] == "leg"]
+    planned = [(index, "ALLOW", point["north_m"], point["east_m"]) for index, point in enumerate(GRID)]
+    grid_outcome = next((r for r in records if r["event"] == "outcome" and r.get("legs_flown") is not None), {})
+    check("audit log shows each grid leg gated on fresh telemetry before it was flown",
+          legs == planned and grid_outcome.get("legs_flown") == len(GRID), f"legs={legs}")
     snapshots = all(isinstance(r["telemetry"], dict) and r["telemetry"]["age_s"] is not None for r in records)
     check("every audit record carries a telemetry snapshot", snapshots, f"{len(records)} records")
     try:

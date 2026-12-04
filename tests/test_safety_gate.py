@@ -7,7 +7,7 @@ from dataclasses import FrozenInstanceError, replace
 
 import pytest
 
-from sitl_mcp_guard.safety_gate import GateDecision, SafetyPolicy, evaluate
+from sitl_mcp_guard.safety_gate import GateDecision, SafetyPolicy, evaluate, policy_problem
 
 POLICY = SafetyPolicy()
 NAN, INF = float("nan"), float("inf")
@@ -243,7 +243,7 @@ def test_grid_steps_are_measured_from_the_previous_waypoint():
 # ---- speed cap ----
 
 
-@pytest.mark.parametrize("speed", [0.01, 2.0, POLICY.max_speed_mps])
+@pytest.mark.parametrize("speed", [POLICY.min_speed_mps, 2.0, POLICY.max_speed_mps])
 def test_speed_inside_or_on_the_cap_is_allowed(speed):
     assert_allowed(evaluate(goto(speed=speed), telemetry()))
     assert_allowed(evaluate(grid((10, 0, 10), speed=speed), telemetry()))
@@ -255,8 +255,8 @@ def test_speed_over_the_cap_is_denied(speed):
     assert_denied(evaluate(grid((10, 0, 10), speed=speed), telemetry()), "speed_cap")
 
 
-@pytest.mark.parametrize("speed", [0.0, -0.01, -2.0])
-def test_zero_or_negative_speed_is_denied(speed):
+@pytest.mark.parametrize("speed", [POLICY.min_speed_mps - 0.001, 0.05, 1e-320, 0.0, -0.01, -2.0])
+def test_speed_below_the_minimum_is_denied(speed):
     assert_denied(evaluate(goto(speed=speed), telemetry()), "speed_cap")
     assert_denied(evaluate(grid((10, 0, 10), speed=speed), telemetry()), "speed_cap")
 
@@ -331,9 +331,21 @@ def test_gps_fix_must_be_an_integer_of_at_least_3d(fix):
     assert_denied(evaluate(goto(), telemetry(gps_fix=fix)), "gps_fix")
 
 
-@pytest.mark.parametrize("fix", [3, 4, 6])
+@pytest.mark.parametrize("fix", [3, 4, 6, 8])
 def test_gps_fix_3d_or_better_is_allowed(fix):
     assert_allowed(evaluate(goto(), telemetry(gps_fix=fix)))
+
+
+@pytest.mark.parametrize("fix", [9, 255, 10**6])
+def test_gps_fix_above_the_highest_mavlink_value_is_denied(fix):
+    assert_denied(evaluate(goto(), telemetry(gps_fix=fix)), "gps_fix")
+
+
+@pytest.mark.parametrize("battery", [100.01, 150.0, 1e9])
+def test_battery_above_100_percent_is_denied_as_invalid(battery):
+    assert_allowed(evaluate(goto(), telemetry(battery_pct=100.0)))
+    assert_denied(evaluate(goto(), telemetry(battery_pct=battery)), "battery_floor")
+    assert_denied(evaluate({"type": "takeoff", "alt_m": 10}, on_ground(battery_pct=battery)), "battery_floor")
 
 
 def test_telemetry_age_limit():
@@ -374,10 +386,102 @@ def test_armed_flag_must_be_a_real_bool(armed):
     assert_denied(evaluate(goto(), telemetry(armed=armed)), "telemetry_missing")
 
 
-def test_a_policy_with_nan_limits_denies_instead_of_allowing():
-    for name in ("max_radius_m", "min_alt_m", "max_alt_m", "max_speed_mps", "max_step_m", "min_battery_pct",
-                 "max_telemetry_age_s"):
-        assert evaluate(goto(), telemetry(), replace(POLICY, **{name: NAN})).allowed is False, name
+# ---- the policy itself is validated on every call ----
+
+FLOAT_LIMITS = ["max_radius_m", "min_alt_m", "max_alt_m", "min_speed_mps", "max_speed_mps", "max_step_m",
+                "min_battery_pct", "max_telemetry_age_s"]
+ALL_LIMITS = [*FLOAT_LIMITS, "max_waypoints", "min_gps_fix"]
+
+
+def assert_policy_refused(policy) -> None:
+    for cmd, state in (({"type": "takeoff", "alt_m": 10}, on_ground()), (goto(), telemetry()),
+                       (grid(GOOD), telemetry()), ({"type": "continue_mission"}, telemetry())):
+        assert_denied(evaluate(cmd, state, policy), "invalid_policy")
+    assert isinstance(policy_problem(policy), str)
+
+
+@pytest.mark.parametrize("name", FLOAT_LIMITS)
+@pytest.mark.parametrize("bad", [NAN, INF, -INF, None, "5", True, False])
+def test_a_non_finite_or_wrongly_typed_policy_limit_is_refused(name, bad):
+    assert_policy_refused(replace(POLICY, **{name: bad}))
+
+
+@pytest.mark.parametrize("name", ["max_waypoints", "min_gps_fix"])
+@pytest.mark.parametrize("bad", [NAN, INF, None, "3", True, 3.0])
+def test_a_policy_count_that_is_not_an_integer_is_refused(name, bad):
+    assert_policy_refused(replace(POLICY, **{name: bad}))
+
+
+@pytest.mark.parametrize("name", ["max_radius_m", "max_alt_m", "max_speed_mps", "max_step_m", "max_telemetry_age_s",
+                                  "max_waypoints"])
+@pytest.mark.parametrize("bad", [0, -1])
+def test_a_zero_or_negative_policy_maximum_is_refused(name, bad):
+    assert_policy_refused(replace(POLICY, **{name: bad}))
+
+
+@pytest.mark.parametrize("changes", [
+    {"min_speed_mps": 0.0}, {"min_speed_mps": -0.1}, {"min_speed_mps": 5.01}, {"min_speed_mps": 1e-320, "max_speed_mps": 0.0},
+    {"min_alt_m": 30.01}, {"min_alt_m": -5.0, "max_alt_m": -10.0},
+    {"min_battery_pct": -0.01}, {"min_battery_pct": 100.01},
+    {"min_gps_fix": -1}, {"min_gps_fix": 9},
+])
+def test_an_inconsistent_policy_is_refused(changes):
+    assert_policy_refused(replace(POLICY, **changes))
+
+
+@pytest.mark.parametrize("policy", [None, {}, "default", 5, SafetyPolicy])
+def test_something_that_is_not_a_policy_is_refused(policy):
+    assert_policy_refused(policy)
+
+
+@pytest.mark.parametrize("changes", [
+    {"min_speed_mps": 5.0}, {"min_alt_m": 30.0}, {"min_alt_m": 10.0, "max_alt_m": 10.0}, {"min_battery_pct": 0.0},
+    {"min_battery_pct": 100.0}, {"min_gps_fix": 0}, {"min_gps_fix": 8}, {"max_waypoints": 1}, {"max_radius_m": 0.001},
+])
+def test_a_policy_on_its_own_limits_is_accepted(changes):
+    policy = replace(POLICY, **changes)
+    assert policy_problem(policy) is None
+    assert evaluate(goto(), telemetry(), policy).rule != "invalid_policy"
+
+
+def test_the_default_policy_is_valid_and_rtl_ignores_a_bad_policy():
+    assert policy_problem(POLICY) is None
+    assert_allowed(evaluate({"type": "rtl"}, None, replace(POLICY, max_radius_m=NAN)))
+    assert_allowed(evaluate({"type": "rtl"}, None, None))
+
+
+# ---- flight mode ----
+
+
+@pytest.mark.parametrize("mode", ["RTL", "LAND", "LOITER", "STABILIZE", "BRAKE", "ALT_HOLD", "guided", "GUIDED ", "",
+                                  None, 4, True, ["GUIDED"]])
+def test_goto_grid_and_continue_need_guided_mode(mode):
+    for cmd in (goto(), grid(GOOD), {"type": "continue_mission"}):
+        assert_denied(evaluate(cmd, telemetry(mode=mode)), "flight_mode")
+
+
+def test_missing_mode_is_denied():
+    state = telemetry()
+    del state["mode"]
+    for cmd in (goto(), grid(GOOD), {"type": "continue_mission"}):
+        assert_denied(evaluate(cmd, state), "flight_mode")
+
+
+def test_takeoff_does_not_need_guided_mode():
+    assert_allowed(evaluate({"type": "takeoff", "alt_m": 10}, on_ground(mode="STABILIZE")))
+
+
+# ---- takeoff position ----
+
+
+@pytest.mark.parametrize("north,east", ON_THE_FENCE)
+def test_takeoff_on_the_fence_is_allowed(north, east):
+    assert_allowed(evaluate({"type": "takeoff", "alt_m": 10}, on_ground(north_m=north, east_m=east)))
+
+
+@pytest.mark.parametrize("north,east", [(50.01, 0.0), (0.0, -50.01), (36.0, 36.0), (500.0, 0.0)])
+def test_takeoff_outside_the_fence_is_denied(north, east):
+    assert_denied(evaluate({"type": "takeoff", "alt_m": 10}, on_ground(north_m=north, east_m=east)), "geofence")
 
 
 # ---- armed state ----

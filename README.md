@@ -12,14 +12,15 @@ The agent never sends a flight command. It sends a proposal. A small, pure Pytho
 agent (MCP client)
    |  propose_goto_ned(north_m=200, ...)
    v
-server.py        six MCP tools, no flight logic
+server.py        six MCP tools, strict JSON number types, no flight logic
    v
 guard.py         1. read telemetry   2. ask the gate   3. write the audit record
    |             4. execute only decision.sanitized_cmd   5. write the outcome
+   |             one call at a time (a lock covers all five steps)
    v
-safety_gate.py   evaluate(cmd, telemetry, policy) -> GateDecision      (pure, 144 lines)
+safety_gate.py   evaluate(cmd, telemetry, policy) -> GateDecision      (pure, 181 lines)
    v
-adapters/        fake_vehicle.py (offline, deterministic)  |  sitl_mavlink.py (pymavlink, real SITL)
+adapters/        fake_vehicle.py (offline, deterministic)  |  sitl_mavlink.py (pymavlink, loopback SITL only)
 ```
 
 The gate is the file to read first: [src/sitl_mcp_guard/safety_gate.py](src/sitl_mcp_guard/safety_gate.py).
@@ -30,30 +31,32 @@ Positions are metres from home: `north_m`, `east_m`, and `alt_m` as height above
 
 | Rule name | Denies when | Default |
 |---|---|---|
-| `geofence` | horizontal distance from home is over the limit (a circle, like ArduPilot's `FENCE_RADIUS`) | 50 m |
+| `geofence` | a target is farther from home than the limit (a circle, like ArduPilot's `FENCE_RADIUS`), or a takeoff is proposed while the vehicle itself sits outside the fence | 50 m |
 | `altitude_bounds` | commanded height is outside the band | 2 m to 30 m |
-| `speed_cap` | speed is zero, negative or over the cap | 5 m/s |
+| `speed_cap` | speed is below `min_speed_mps` (so zero, negative and values like `1e-320` are out) or over `max_speed_mps` | 0.1 to 5 m/s |
 | `step_distance` | one leg, measured from the previous point, is too long | 40 m |
-| `battery_floor` | battery is below the floor | 25 % |
+| `flight_mode` | goto, grid or the per-leg check while the vehicle is not in `GUIDED` | |
+| `armed_state` | takeoff while armed, or goto / grid while disarmed | |
+| `battery_floor` | battery is below the floor, or reported above 100 % | 25 % |
 | `ekf_unhealthy` | `ekf_ok` is anything other than `true` | |
-| `gps_fix` | GPS fix type is below 3D | 3 |
+| `gps_fix` | GPS fix type is below 3D, or above 8 (the highest MAVLink value) | 3 |
 | `telemetry_missing` | telemetry is absent, or a field is missing, non-finite or the wrong type | |
 | `telemetry_stale` | the oldest telemetry reading is too old | 2 s |
-| `armed_state` | takeoff while armed, or goto / grid while disarmed | |
 | `non_finite` | a command number is `NaN`, infinite, `None`, a string or a bool | |
 | `empty_mission`, `mission_too_long` | waypoint list is empty, not a list, or too long | 20 |
 | `malformed_command` | the command or a waypoint is not an object, or the type is unknown | |
+| `invalid_policy` | the policy itself is not usable: a limit is non-finite, a bool, zero or negative where it must be positive, or the limits contradict each other | |
 | `gate_error` | the gate itself raised an exception (a bug must never become an allow) | |
-| `rejected_before_gate` | the MCP SDK refused the arguments before a tool ran (audited as a DENY) | |
+| `rejected_before_gate` | the MCP layer refused the arguments before a tool ran (audited as a DENY) | |
 
 Design points:
 
-- **Fail closed.** `evaluate()` has one line that builds an allow. Every other path, including an unexpected exception, returns a denial.
+- **Fail closed.** `evaluate()` has one line that builds an allow. Every other path, including an unexpected exception and a bad policy, returns a denial.
 - **Pure.** No I/O, no clock, no state. Same inputs, same decision. That is what makes it testable at every boundary.
 - **Sanitized output.** The gate returns a rebuilt command that holds only known keys and finite floats. The adapter executes that, never the agent's original dict.
-- **Whole mission first.** `propose_inspection_grid` validates every waypoint before the first one is flown. One bad waypoint denies the mission.
-- **Health is checked again in flight.** Before each leg of an approved grid the guard asks the gate again. If battery, EKF, GPS or telemetry freshness fails, it commands RTL.
-- **RTL is always allowed.** `trigger_rtl` passes the gate with any telemetry, including none.
+- **Whole mission first, then every leg again.** `propose_inspection_grid` validates every waypoint before the first one is flown. Then, just before each leg, the guard reads fresh telemetry and gates that leg from the vehicle's measured position. An arrival that stops 0.5 m short cannot stretch a limit-length next leg past `max_step_m`, and a change of health or flight mode stops the mission.
+- **An abort does not fight a failsafe.** When a mission is stopped, the guard commands RTL only if the vehicle is armed and still in `GUIDED`, or if its state is unknown. A vehicle that is disarmed, or that a failsafe or a pilot already moved to `LAND`, `RTL`, `BRAKE`, `LOITER` or another mode, is left in that mode. The telemetry that triggered the abort is stored in the audit record.
+- **RTL is always allowed.** `trigger_rtl` passes the gate with any telemetry, including none, and with any policy.
 
 ## MCP tools
 
@@ -61,16 +64,28 @@ Design points:
 |---|---|---|
 | `get_telemetry()` | read-only | position, battery, EKF, GPS, armed, mode |
 | `get_safety_policy()` | read-only | the limits in force |
-| `propose_takeoff(alt_m)` | yes | arm and climb |
-| `propose_goto_ned(north_m, east_m, alt_m, speed_mps=2.0)` | yes | fly to one position |
+| `propose_takeoff(alt_m)` | yes | switch to `GUIDED`, arm, check health once more, climb |
+| `propose_goto_ned(north_m, east_m, alt_m, speed_mps=2.0)` | yes | fly to one position (needs `GUIDED`) |
 | `propose_inspection_grid(waypoints, speed_mps=2.0)` | yes | fly a list of `{north_m, east_m, alt_m}` in order |
-| `trigger_rtl()` | always allowed | return to launch and land |
+| `trigger_rtl()` | always allowed | switch to RTL mode |
 
-A gated tool answers `{"verdict": "ALLOW" | "DENY", "rule": ..., "reason": ...}` and, when allowed, an `outcome`.
+A gated tool answers `{"verdict": "ALLOW" | "DENY", "rule": ..., "reason": ...}` and, when allowed, an `outcome` (a grid also reports `legs_flown`).
+
+- Numbers must be JSON numbers. `true`, `false` and strings such as `"12"` are refused by the tool schema and audited as `rejected_before_gate`.
+- `trigger_rtl` answers `"outcome": "rtl_mode_confirmed"` as soon as the vehicle reports RTL mode. It does not wait for the landing. Poll `get_telemetry` until `armed` is `false`.
+- Calls run one at a time. A call that arrives while a move is in flight waits for that move to finish, and that includes `trigger_rtl`: an active move cannot be preempted through this server. One goto waits at most 120 s.
 
 ## Audit log
 
-`audit.jsonl` is append-only, one JSON object per line: the proposal as received, the verdict, the rule, the sanitized command and the telemetry snapshot the gate saw. A second record holds the outcome after execution. Each line stores the SHA-256 of the previous line, so an edited, removed or reordered line is found by `audit.verify()`. The chain makes tampering evident. It does not prevent it: someone who can rewrite the whole file can rebuild the chain, and the last line has no successor to protect it.
+`audit.jsonl` is append-only, one JSON object per line. A `proposal` record holds the proposal as received, the verdict, the rule, the sanitized command and the telemetry snapshot the gate saw. A `leg` record holds the same for each grid leg. An `outcome` record holds the result, the telemetry afterwards and, for an abort, `abort_trigger_telemetry`.
+
+Each line stores the SHA-256 of the previous line, so an edited, removed or reordered line is found by the verifier:
+
+```
+python -m sitl_mcp_guard.audit verify evidence/sitl-smoke-2026-12-04/audit.jsonl
+```
+
+It prints the record count and the head hash, and exits non-zero on a broken chain, a line that is not a JSON object, or a file that does not end with a newline. The chain makes tampering evident. It does not prevent it. Someone who can rewrite the whole file can rebuild the chain, and complete lines cut off the end leave a shorter chain that still verifies. To catch that, keep the printed head hash somewhere else and compare.
 
 ## Quick start
 
@@ -83,53 +98,67 @@ python scripts/mutation_check.py
 python -m sitl_mcp_guard.server --backend fake
 ```
 
-The server speaks MCP over stdio. To use the simulator, install the `sitl` extra, start ArduPilot Copter SITL with MAVLink going to a UDP port, and run:
+The server speaks MCP over stdio. To use the simulator, start ArduPilot Copter SITL with MAVLink going to a loopback port, and run:
 
 ```
 python -m sitl_mcp_guard.server --backend sitl --connect udpin:127.0.0.1:14550 --audit audit.jsonl
 ```
 
-`--policy limits.json` replaces any `SafetyPolicy` defaults.
+`--connect` accepts only `tcp:`, `tcpin:`, `udp:`, `udpin:` or `udpout:` on `127.0.0.1` or `localhost`. Serial ports and other hosts are refused at startup and again in the adapter.
+
+`--policy limits.json` replaces `SafetyPolicy` defaults. The file is checked strictly: unknown keys, `NaN`, `Infinity`, bools, strings and inconsistent limits stop the server with an error.
 
 ## Verification
 
 | Check | Result | How to run it |
 |---|---|---|
-| Unit tests for the gate | 238 passed in about 0.2 s | `python -m pytest tests/test_safety_gate.py` |
-| End-to-end MCP tests on the fake vehicle | 25 passed in about 2 s (most of it is importing the MCP SDK) | `python -m pytest tests/test_mcp_offline.py` |
-| Mutation check | 49 of 49 mutants caught | `python scripts/mutation_check.py` |
-| Real ArduPilot SITL smoke test | PASS, 12 of 12 checks, ArduPilot 4.7.2 (fb773567) Copter SITL, 2026-12-04 | `scripts/run_sitl_smoke.sh OUT_DIR` |
+| Unit tests for the gate | 377 passed | `python -m pytest tests/test_safety_gate.py` |
+| End-to-end MCP tests on the fake vehicle | 123 passed | `python -m pytest tests/test_mcp_offline.py` |
+| SITL adapter tests on a fake MAVLink link | 42 passed | `python -m pytest tests/test_sitl_mavlink_offline.py` |
+| All tests | 542 passed | `python -m pytest` |
+| Mutation check | 77 of 77 mutants caught | `python scripts/mutation_check.py` |
+| Real ArduPilot SITL smoke test | recorded runs below | `bash scripts/run_sitl_smoke.sh OUT_DIR` |
 
-The mutation check weakens or removes one safety check at a time in a temporary copy of the gate (limit off, limit loosened by 0.5, type check off, catch-all turned into an allow, and so on) and requires the gate's unit tests to fail for each one.
+The mutation check weakens or removes one safety check at a time in a temporary copy of the gate (limit off, limit loosened, type check off, policy check skipped, catch-all turned into an allow, and so on) and requires the gate's unit tests to fail for each one.
 
-The SITL smoke test starts `arducopter` in a private network namespace and drives it through the MCP server over stdio: takeoff, a 2-point inspection, a 200 m goto that the geofence denies, a grid with a bad second waypoint that is denied as a whole, then RTL and landing. The audit transcript and check summary of the recorded run are in [evidence/sitl-smoke-2026-12-04/](evidence/sitl-smoke-2026-12-04/).
+The SITL smoke test starts `arducopter` in a private network namespace and drives it through the MCP server over stdio: takeoff, a 2-point inspection, a 200 m goto that the geofence denies, a grid with a bad second waypoint that is denied as a whole, then RTL and landing. `ARDUPILOT_DIR` points at an ArduPilot checkout with a built SITL binary and `PYTHON` at an interpreter with this package's dependencies.
 
-The first SITL run failed one check, and that run is kept in [evidence/sitl-smoke-try1-speed-bug/](evidence/sitl-smoke-try1-speed-bug/). It measured 5.54 m/s on a leg commanded at 3 m/s. Copter's guided mode resets its speed limit when the first position target arrives after a takeoff, so a speed sent before the target was discarded. The adapter now sends the speed after the target, and the recorded run measured 3.08 m/s. The gate was right in both runs. The bug was in the adapter, and only the simulator could show it.
+Recorded runs, all on 2026-12-04 against ArduPilot 4.7.2 (fb773567) Copter SITL:
+
+| Transcript | Code under test | Result |
+|---|---|---|
+| [evidence/sitl-smoke-try1-speed-bug/](evidence/sitl-smoke-try1-speed-bug/) | first version | FAIL, 11 of 12 checks: 5.54 m/s measured on a leg commanded at 3 m/s |
+| [evidence/sitl-smoke-2026-12-04/](evidence/sitl-smoke-2026-12-04/) | first version with the speed fix | PASS, 12 of 12 checks: 3.08 m/s measured |
+| [evidence/sitl-smoke-2026-12-04-review-fixes/](evidence/sitl-smoke-2026-12-04-review-fixes/) | this version, after the review fixes | PASS, 14 of 14 checks: 3.1 m/s measured, both grid legs gated and flown, RTL confirmed in flight |
+
+The first run found a real adapter bug. Copter's guided mode resets its speed limit when the first position target arrives after a takeoff, so a speed sent before the target was discarded. The adapter now sends the speed after the target. The gate was right in both runs, and only the simulator could show the bug. The first two transcripts were recorded before the review fixes in this version: their RTL outcome reads `completed`, and they have no `leg` records.
 
 ## Limits
 
 - Simulator and fake vehicle only. No hardware flight.
+- The loopback-only check looks at the connection string. It cannot know what is behind the port: local port forwarding or a serial-to-UDP bridge could still put a real vehicle on loopback. Do not do that.
 - The gate checks commanded targets, not the path between them, and it knows nothing about obstacles or terrain.
 - The fence is a cylinder around home. The local frame uses a flat-earth conversion, which is fine at tens of metres and not at long range.
-- The gate's speed cap is a commanded speed. The adapter sets it with `MAV_CMD_DO_CHANGE_SPEED`; the autopilot is what holds it.
-- Tools block until the vehicle finishes a move, so one slow move holds the MCP call open.
+- The gate's speed limits apply to the commanded speed. The adapter sets it with `MAV_CMD_DO_CHANGE_SPEED`; the autopilot is what holds it.
+- Telemetry age is measured from when each message was received here, not from a vehicle timestamp. It shows that the link is alive. It cannot show a delay inside the vehicle or the simulator.
+- Execution is serialized and a move in flight cannot be preempted, not even by `trigger_rtl`. The longest wait is one goto (120 s ceiling) or one takeoff.
+- A slow leg that cannot finish inside the 120 s ceiling is aborted, although the gate allowed it (40 m at 0.1 m/s, for example).
 - Health is re-checked between legs, not during a leg.
 - One vehicle, one client, no authentication. The stdio transport trusts whoever started the process.
-- The MCP SDK converts some JSON values before a tool runs (for example `"12"` becomes `12.0`). The gate then checks the converted number, which is the number that would be executed.
 
 ## Layout
 
 ```
 src/sitl_mcp_guard/safety_gate.py        the gate (read this first)
-src/sitl_mcp_guard/guard.py              gate -> audit -> execute, abort to RTL
-src/sitl_mcp_guard/audit.py              hash-chained JSONL log
-src/sitl_mcp_guard/server.py             MCP tools and the command line
-src/sitl_mcp_guard/adapters/             fake_vehicle.py, sitl_mavlink.py
-tests/                                   gate unit tests, MCP end-to-end tests
+src/sitl_mcp_guard/guard.py              gate -> audit -> execute, per-leg checks, abort
+src/sitl_mcp_guard/audit.py              hash-chained JSONL log and its verifier
+src/sitl_mcp_guard/server.py             MCP tools, policy loading, the command line
+src/sitl_mcp_guard/adapters/             fake_vehicle.py, sitl_mavlink.py, loopback check
+tests/                                   gate unit tests, MCP end-to-end tests, adapter tests
 scripts/mutation_check.py                mutation check
 scripts/sitl_smoke_test.py               smoke test on a running SITL
 scripts/run_sitl_smoke.sh                starts SITL in a private namespace, then the smoke test
-evidence/                                audit transcript of a real SITL run
+evidence/                                audit transcripts of real SITL runs
 ```
 
 ## License

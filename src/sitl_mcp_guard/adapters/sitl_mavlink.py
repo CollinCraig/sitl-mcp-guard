@@ -4,6 +4,7 @@ It executes commands the safety gate already approved and reads telemetry from
 HEARTBEAT, GLOBAL_POSITION_INT, SYS_STATUS, EKF_STATUS_REPORT, GPS_RAW_INT and
 HOME_POSITION. No background thread: each read drops whatever is queued on the
 socket and waits for new messages, so a reading is never older than the wait.
+The connection string must point at this machine's loopback.
 """
 
 from __future__ import annotations
@@ -15,6 +16,9 @@ import time
 os.environ.setdefault("MAVLINK20", "1")  # must be set before pymavlink is imported
 
 from pymavlink import mavutil  # noqa: E402
+
+from sitl_mcp_guard.adapters import require_loopback_url  # noqa: E402
+from sitl_mcp_guard.safety_gate import SafetyPolicy, evaluate  # noqa: E402
 
 mavlink = mavutil.mavlink
 
@@ -38,8 +42,17 @@ POSITION_ONLY = (
 
 class SitlMavlinkVehicle:
     ARRIVE_M = 0.5  # a move is done when the vehicle is this close to its target
+    max_move_timeout_s = 120.0  # hard ceiling on the wait for one goto, whatever the distance and speed
 
-    def __init__(self, url: str = "udpin:127.0.0.1:14550", connect_timeout_s: float = 60.0, rate_hz: float = 5.0):
+    def __init__(
+        self,
+        url: str = "udpin:127.0.0.1:14550",
+        policy: SafetyPolicy | None = None,
+        connect_timeout_s: float = 60.0,
+        rate_hz: float = 5.0,
+    ):
+        require_loopback_url(url)
+        self.policy = policy or SafetyPolicy()
         self.master = mavutil.mavlink_connection(url, source_system=255)
         if self.master.wait_heartbeat(timeout=connect_timeout_s) is None:
             raise ConnectionError(f"no MAVLink heartbeat on {url} within {connect_timeout_s:.0f} s")
@@ -72,13 +85,19 @@ class SitlMavlinkVehicle:
             "mode": mavutil.mode_string_v10(heartbeat) if heartbeat else None,
             "firmware": self.firmware,
             "max_goto_ground_speed_mps": round(self.max_goto_ground_speed_mps, 2),
-            # Age of the oldest reading. None when any message is missing, which the gate denies.
+            # Seconds since the oldest reading arrived here (local receipt time, not a vehicle
+            # timestamp). None when any message is missing, which the gate denies.
             "age_s": round(time.monotonic() - min(stamp for stamp, _ in got.values()), 3) if complete else None,
         }
 
     def takeoff(self, alt_m: float) -> None:
         self._set_mode("GUIDED")
         self._arm()
+        # Mode switch and arming took time. Check the vehicle again before it leaves the ground.
+        ready = evaluate({"type": "continue_mission"}, self.telemetry(), self.policy)
+        if not ready.allowed:
+            self._disarm_quietly()
+            raise RuntimeError(f"takeoff stopped after arming, no climb commanded: {ready.rule}: {ready.reason}")
         self._command(mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, alt_m)
         self._wait_for(f"climb to {alt_m} m", lambda: self._position()[2] >= alt_m - self.ARRIVE_M, 30 + 4 * alt_m)
 
@@ -97,35 +116,56 @@ class SitlMavlinkVehicle:
         # restarts Copter's guided position controller, which resets its speed limit to the
         # WPNAV default and discards a speed set earlier (found by the SITL smoke test).
         self._command(mavlink.MAV_CMD_DO_CHANGE_SPEED, 1, speed_mps, -1)  # 1 = ground speed, -1 = keep throttle
+        timeout_s = min(max(distance / speed_mps * 2.5 + 15.0, 15.0), self.max_move_timeout_s)
         arrived = lambda: math.dist(self._position(track_speed=True), target) <= self.ARRIVE_M  # noqa: E731
-        self._wait_for(f"arrival at {target}", arrived, 30 + 3 * distance / speed_mps)
+        self._wait_for(f"arrival at {target}", arrived, timeout_s)
 
-    def rtl(self) -> None:
+    def rtl(self) -> str:
+        """Switch to RTL and return once the vehicle reports that mode. Does not wait for the landing."""
         self._set_mode("RTL")
+        return "rtl_mode_confirmed"
 
     # ---- MAVLink plumbing ----
 
+    def _from_vehicle(self, message) -> bool:
+        """True for a message sent by the autopilot this adapter is connected to."""
+        component = self.master.target_component
+        return message.get_srcSystem() == self.master.target_system and (
+            component == 0 or message.get_srcComponent() == component
+        )
+
+    def _drain(self, deadline: float) -> None:
+        """Drop everything already queued on the link, so later reads only see new messages."""
+        while time.monotonic() < deadline and self.master.recv_match(blocking=False) is not None:
+            pass
+
     def _fresh(self, names, timeout_s: float = 3.0) -> dict:
         """Drop everything already queued, then wait for one new message of each named type."""
-        while self.master.recv_match(blocking=False) is not None:
-            pass
+        deadline = time.monotonic() + timeout_s  # the drain counts against the same deadline
+        self._drain(deadline)
         got: dict = {}
-        deadline = time.monotonic() + timeout_s
         while len(got) < len(names) and time.monotonic() < deadline:
             message = self.master.recv_match(type=list(names), blocking=True, timeout=0.2)
-            if message is not None and message.get_srcSystem() == self.master.target_system:
+            if message is not None and self._from_vehicle(message):
                 got[message.get_type()] = (time.monotonic(), message)
         return got
 
     def _firmware(self) -> str | None:
-        """Version and git hash the vehicle reports about itself, for the audit log."""
-        self._command(mavlink.MAV_CMD_REQUEST_MESSAGE, mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION)
-        version = self.master.recv_match(type="AUTOPILOT_VERSION", blocking=True, timeout=3.0)
-        if version is None:
-            return None
-        number = version.flight_sw_version
-        git_hash = bytes(version.flight_custom_version).rstrip(b"\0").decode("ascii", "replace")
-        return f"ArduPilot {number >> 24 & 255}.{number >> 16 & 255}.{number >> 8 & 255} ({git_hash})"
+        """Version and git hash the vehicle reports about itself, for the audit log. None if it does not say."""
+        deadline = time.monotonic() + 3.0
+        self._drain(deadline)
+        # Sent without waiting for the ACK: the reply may arrive before or after it.
+        self.master.mav.command_long_send(
+            self.master.target_system, self.master.target_component, mavlink.MAV_CMD_REQUEST_MESSAGE, 0,
+            mavlink.MAVLINK_MSG_ID_AUTOPILOT_VERSION, 0, 0, 0, 0, 0, 0,
+        )  # fmt: skip
+        while time.monotonic() < deadline:
+            version = self.master.recv_match(type="AUTOPILOT_VERSION", blocking=True, timeout=0.5)
+            if version is not None and self._from_vehicle(version):
+                number = version.flight_sw_version
+                git_hash = bytes(version.flight_custom_version).rstrip(b"\0").decode("ascii", "replace")
+                return f"ArduPilot {number >> 24 & 255}.{number >> 16 & 255}.{number >> 8 & 255} ({git_hash})"
+        return None
 
     def _heartbeat(self):
         got = self._fresh(("HEARTBEAT",))
@@ -154,15 +194,16 @@ class SitlMavlinkVehicle:
         return home_lat + round(north_m / M_PER_E7_DEG), home_lon + round(east_m / east_scale)
 
     def _command(self, command: int, *params: float, timeout_s: float = 3.0) -> None:
-        """Send one COMMAND_LONG and require the vehicle to answer MAV_RESULT_ACCEPTED."""
+        """Send one COMMAND_LONG and require this vehicle to answer MAV_RESULT_ACCEPTED."""
+        deadline = time.monotonic() + timeout_s
+        self._drain(deadline)  # an ACK left over from an earlier command must not answer this one
         padded = [*params, *([0] * (7 - len(params)))]
         self.master.mav.command_long_send(
             self.master.target_system, self.master.target_component, command, 0, *padded
         )
-        deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             ack = self.master.recv_match(type="COMMAND_ACK", blocking=True, timeout=0.5)
-            if ack is not None and ack.command == command:
+            if ack is not None and self._from_vehicle(ack) and ack.command == command:
                 if ack.result != mavlink.MAV_RESULT_ACCEPTED:
                     raise RuntimeError(f"vehicle refused command {command}: MAV_RESULT {ack.result}")
                 return
@@ -186,6 +227,13 @@ class SitlMavlinkVehicle:
                 time.sleep(2.0)
         armed = lambda: bool(self._heartbeat().base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED)  # noqa: E731
         self._wait_for("armed state", armed, 5)
+
+    def _disarm_quietly(self) -> None:
+        """Best effort: the vehicle is on the ground and must not stay armed after a stopped takeoff."""
+        try:
+            self._command(mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0)
+        except (RuntimeError, TimeoutError):
+            pass
 
     @staticmethod
     def _wait_for(what: str, condition, timeout_s: float) -> None:

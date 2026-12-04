@@ -8,14 +8,20 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
+import sys
+import threading
+import time
 
 import pytest
 from mcp import Client
 
-from sitl_mcp_guard import audit
+from sitl_mcp_guard import audit, server
+from sitl_mcp_guard.adapters import require_loopback_url
 from sitl_mcp_guard.adapters.fake_vehicle import FakeVehicle
+from sitl_mcp_guard.guard import Guard
 from sitl_mcp_guard.safety_gate import SafetyPolicy
-from sitl_mcp_guard.server import build_server
+from sitl_mcp_guard.server import build_server, load_policy
 
 
 class Flight:
@@ -53,6 +59,27 @@ def airborne(flight) -> Flight:
     return flight
 
 
+def waypoint(north, east, alt=10) -> dict:
+    return {"north_m": north, "east_m": east, "alt_m": alt}
+
+
+def after_first_leg(vehicle: FakeVehicle, change) -> None:
+    """Run change() once, right after the vehicle finishes its first goto."""
+    original = vehicle.goto_ned
+    done = []
+
+    def goto_then_change(*args):
+        original(*args)
+        if not done:
+            done.append(True)
+            change()
+
+    vehicle.goto_ned = goto_then_change
+
+
+# ---- tools and the happy path ----
+
+
 def test_server_exposes_exactly_the_six_tools(flight):
     async def names():
         async with Client(flight.server) as client:
@@ -66,8 +93,9 @@ def test_server_exposes_exactly_the_six_tools(flight):
 
 def test_read_only_tools_report_state_and_write_no_audit(flight):
     assert flight.call("get_safety_policy") == {
-        "max_radius_m": 50.0, "min_alt_m": 2.0, "max_alt_m": 30.0, "max_speed_mps": 5.0, "max_step_m": 40.0,
-        "max_waypoints": 20, "min_battery_pct": 25.0, "min_gps_fix": 3, "max_telemetry_age_s": 2.0,
+        "max_radius_m": 50.0, "min_alt_m": 2.0, "max_alt_m": 30.0, "min_speed_mps": 0.1, "max_speed_mps": 5.0,
+        "max_step_m": 40.0, "max_waypoints": 20, "min_battery_pct": 25.0, "min_gps_fix": 3,
+        "max_telemetry_age_s": 2.0,
     }
     state = flight.call("get_telemetry")
     assert (state["armed"], state["alt_m"], state["battery_pct"]) == (False, 0.0, 100.0)
@@ -80,9 +108,9 @@ def test_full_allowed_flight_is_executed_and_audited(flight):
         "verdict": "ALLOW", "rule": "ok", "reason": "all checks passed", "outcome": "completed",
     }
     assert flight.call("propose_goto_ned", north_m=10, east_m=0, alt_m=10)["outcome"] == "completed"
-    waypoints = [{"north_m": 20, "east_m": 0, "alt_m": 12}, {"north_m": 20, "east_m": 15, "alt_m": 12}]
-    assert flight.call("propose_inspection_grid", waypoints=waypoints, speed_mps=3)["outcome"] == "completed"
-    assert flight.call("trigger_rtl")["outcome"] == "completed"
+    answer = flight.call("propose_inspection_grid", waypoints=[waypoint(20, 0, 12), waypoint(20, 15, 12)], speed_mps=3)
+    assert (answer["outcome"], answer["legs_flown"]) == ("completed", 2)
+    assert flight.call("trigger_rtl")["outcome"] == "rtl_mode_confirmed"
 
     assert flight.vehicle.calls == [
         ("takeoff", 10.0),
@@ -91,7 +119,6 @@ def test_full_allowed_flight_is_executed_and_audited(flight):
         ("goto_ned", 20.0, 15.0, 12.0, 3.0),
         ("rtl",),
     ]
-    assert flight.vehicle.armed is False
 
     proposals = flight.records("proposal")
     assert [(r["tool"], r["verdict"], r["rule"]) for r in proposals] == [
@@ -104,10 +131,48 @@ def test_full_allowed_flight_is_executed_and_audited(flight):
     assert proposals[0]["telemetry"]["armed"] is False and proposals[0]["telemetry"]["alt_m"] == 0.0
     assert proposals[1]["telemetry"]["armed"] is True and proposals[1]["telemetry"]["alt_m"] == 10.0
     assert proposals[2]["sanitized_cmd"]["waypoints"][1] == {"north_m": 20.0, "east_m": 15.0, "alt_m": 12.0}
+    legs = flight.records("leg")
+    assert [(r["index"], r["verdict"], r["sanitized_cmd"]["north_m"], r["sanitized_cmd"]["east_m"]) for r in legs] == [
+        (0, "ALLOW", 20.0, 0.0), (1, "ALLOW", 20.0, 15.0),
+    ]
+    assert legs[1]["telemetry"]["north_m"] == 20.0  # the second leg was gated from the measured position
     outcomes = flight.records("outcome")
-    assert [r["status"] for r in outcomes] == ["completed"] * 4
+    assert [r["status"] for r in outcomes] == ["completed", "completed", "completed", "rtl_mode_confirmed"]
     assert (outcomes[2]["telemetry"]["north_m"], outcomes[2]["telemetry"]["east_m"]) == (20.0, 15.0)
-    assert audit.verify(flight.audit_path) == 8
+    assert outcomes[2]["legs_flown"] == 2
+    assert audit.verify(flight.audit_path) == 10
+
+
+# ---- RTL contract ----
+
+
+def test_rtl_returns_on_mode_confirmation_and_does_not_pretend_to_land(airborne):
+    answer = airborne.call("trigger_rtl")
+    assert answer == {"verdict": "ALLOW", "rule": "ok", "reason": "all checks passed", "outcome": "rtl_mode_confirmed"}
+    vehicle = airborne.vehicle
+    assert (vehicle.mode, vehicle.armed, vehicle.alt_m) == ("RTL", True, 10.0)  # still flying
+
+    answer = airborne.call("propose_goto_ned", north_m=10, east_m=0, alt_m=10)
+    assert (answer["verdict"], answer["rule"]) == ("DENY", "flight_mode")
+    answer = airborne.call("propose_takeoff", alt_m=10)
+    assert (answer["verdict"], answer["rule"]) == ("DENY", "armed_state")
+    assert vehicle.calls == [("takeoff", 10.0), ("rtl",)]
+
+    vehicle.complete_rtl()
+    assert (vehicle.armed, vehicle.alt_m) == (False, 0.0)
+    assert airborne.call("propose_takeoff", alt_m=5)["verdict"] == "ALLOW"
+
+
+def test_fake_goto_refuses_to_fly_outside_guided_like_the_sitl_adapter():
+    vehicle = FakeVehicle()
+    vehicle.takeoff(10.0)
+    vehicle.rtl()
+    with pytest.raises(RuntimeError, match="not in GUIDED"):
+        vehicle.goto_ned(10.0, 0.0, 10.0, 2.0)
+    assert (vehicle.north_m, vehicle.east_m) == (0.0, 0.0)
+
+
+# ---- denials through the tools ----
 
 
 def test_denied_goto_never_reaches_the_vehicle_and_is_audited(airborne):
@@ -119,7 +184,7 @@ def test_denied_goto_never_reaches_the_vehicle_and_is_audited(airborne):
 
     record = airborne.records("proposal")[-1]
     assert (record["verdict"], record["rule"], record["sanitized_cmd"]) == ("DENY", "geofence", None)
-    assert record["proposal"] == {"type": "goto_ned", "north_m": 200.0, "east_m": 0.0, "alt_m": 10.0, "speed_mps": 2.0}
+    assert record["proposal"] == {"type": "goto_ned", "north_m": 200, "east_m": 0, "alt_m": 10, "speed_mps": 2.0}
     assert record["telemetry"]["alt_m"] == 10.0
     assert len(airborne.records("outcome")) == 1  # only the takeoff ran
 
@@ -128,6 +193,8 @@ def test_denied_goto_never_reaches_the_vehicle_and_is_audited(airborne):
     ({"north_m": 10, "east_m": 0, "alt_m": 31}, "altitude_bounds"),
     ({"north_m": 10, "east_m": 0, "alt_m": 1}, "altitude_bounds"),
     ({"north_m": 10, "east_m": 0, "alt_m": 10, "speed_mps": 9}, "speed_cap"),
+    ({"north_m": 10, "east_m": 0, "alt_m": 10, "speed_mps": 0.05}, "speed_cap"),
+    ({"north_m": 10, "east_m": 0, "alt_m": 10, "speed_mps": 1e-320}, "speed_cap"),
     ({"north_m": 45, "east_m": 0, "alt_m": 10}, "step_distance"),
     ({"north_m": 36, "east_m": 36, "alt_m": 10}, "geofence"),
 ])
@@ -138,56 +205,104 @@ def test_each_goto_limit_is_enforced_through_the_tool(airborne, arguments, rule)
     assert airborne.records("proposal")[-1]["rule"] == rule
 
 
+@pytest.mark.parametrize("mode", ["LOITER", "LAND", "RTL", "STABILIZE"])
+def test_goto_and_grid_are_denied_outside_guided_mode(airborne, mode):
+    airborne.vehicle.inject_mode_change(mode)
+    for tool, arguments in (("propose_goto_ned", waypoint(10, 0)), ("propose_inspection_grid", {"waypoints": [waypoint(10, 0)]})):
+        answer = airborne.call(tool, **arguments)
+        assert (answer["verdict"], answer["rule"]) == ("DENY", "flight_mode")
+    assert airborne.vehicle.calls == [("takeoff", 10.0)]
+
+
+def test_takeoff_is_denied_when_the_vehicle_sits_outside_the_fence(flight):
+    flight.vehicle.north_m = 80.0
+    answer = flight.call("propose_takeoff", alt_m=10)
+    assert (answer["verdict"], answer["rule"]) == ("DENY", "geofence")
+    assert flight.vehicle.calls == []
+
+
 def test_grid_with_one_bad_waypoint_flies_nothing(airborne):
-    waypoints = [
-        {"north_m": 10, "east_m": 0, "alt_m": 10},
-        {"north_m": 20, "east_m": 0, "alt_m": 10},
-        {"north_m": 20, "east_m": 60, "alt_m": 10},  # outside the fence
-        {"north_m": 10, "east_m": 10, "alt_m": 10},
-    ]
+    waypoints = [waypoint(10, 0), waypoint(20, 0), waypoint(20, 60), waypoint(10, 10)]  # the third is outside the fence
     answer = airborne.call("propose_inspection_grid", waypoints=waypoints)
     assert (answer["verdict"], answer["rule"]) == ("DENY", "geofence")
     assert "waypoint 2" in answer["reason"]
     assert airborne.vehicle.calls == [("takeoff", 10.0)]
     assert (airborne.vehicle.north_m, airborne.vehicle.east_m) == (0.0, 0.0)
+    assert airborne.records("leg") == []
 
 
 def test_nan_inside_a_waypoint_is_denied_and_the_audit_stays_strict_json(airborne):
-    waypoints = [{"north_m": 10, "east_m": 0, "alt_m": 10}, {"north_m": float("nan"), "east_m": 0, "alt_m": 10}]
+    waypoints = [waypoint(10, 0), waypoint(float("nan"), 0)]
     answer = airborne.call("propose_inspection_grid", waypoints=waypoints)
     assert (answer["verdict"], answer["rule"]) == ("DENY", "non_finite")
     assert airborne.vehicle.calls == [("takeoff", 10.0)]
 
     def reject_constant(name):
-        raise AssertionError(f"audit log contains the non-JSON token {name}")
+        raise AssertionError(f"audit log contains the non-JSON value {name}")
 
     for line in airborne.audit_path.read_text(encoding="utf-8").splitlines():
         json.loads(line, parse_constant=reject_constant)
+
+
+# ---- what the MCP layer refuses before the gate ----
 
 
 @pytest.mark.parametrize("tool,arguments", [
     ("propose_takeoff", {"alt_m": "high"}),
     ("propose_takeoff", {"alt_m": None}),
     ("propose_takeoff", {}),
+    ("propose_takeoff", {"alt_m": True}),
+    ("propose_takeoff", {"alt_m": False}),
+    ("propose_takeoff", {"alt_m": "12"}),
     ("propose_goto_ned", {"north_m": [1], "east_m": 0, "alt_m": 10}),
+    ("propose_goto_ned", {"north_m": True, "east_m": 0, "alt_m": 10}),
+    ("propose_goto_ned", {"north_m": 10, "east_m": 0, "alt_m": 10, "speed_mps": "2"}),
+    ("propose_goto_ned", {"north_m": 10, "east_m": 0, "alt_m": 10, "speed_mps": True}),
     ("propose_inspection_grid", {"waypoints": "everywhere"}),
+    ("propose_inspection_grid", {"waypoints": [{"north_m": 10, "east_m": 0, "alt_m": 10}], "speed_mps": "3"}),
 ])
 def test_call_rejected_by_the_mcp_schema_is_still_audited_as_a_deny(flight, tool, arguments):
     answer = flight.call(tool, **arguments)
     assert "error" in answer
     assert flight.vehicle.calls == []
-    record = flight.records("proposal")[-1]
-    assert (record["tool"], record["verdict"], record["rule"]) == (tool, "DENY", "rejected_before_gate")
-    assert record["proposal"] == arguments
+    records = flight.records()
+    assert len(records) == 1
+    assert (records[0]["tool"], records[0]["verdict"], records[0]["rule"]) == (tool, "DENY", "rejected_before_gate")
+    assert records[0]["proposal"] == arguments
+
+
+def test_integers_and_floats_pass_the_strict_schema(flight):
+    assert flight.call("propose_takeoff", alt_m=10)["verdict"] == "ALLOW"
+    assert flight.call("propose_goto_ned", north_m=5, east_m=2.5, alt_m=10.0, speed_mps=1)["verdict"] == "ALLOW"
+    assert flight.vehicle.calls[-1] == ("goto_ned", 5.0, 2.5, 10.0, 1.0)
+
+
+def test_an_error_after_the_tool_started_is_not_logged_as_a_pre_gate_rejection(flight, monkeypatch):
+    original = audit.AuditLog.append
+
+    def append_unless_outcome(self, record):
+        if record["event"] == "outcome":
+            raise OSError("disk full")
+        original(self, record)
+
+    monkeypatch.setattr(audit.AuditLog, "append", append_unless_outcome)
+    answer = flight.call("propose_takeoff", alt_m=10)
+    assert "error" in answer  # the client sees a tool error, not a verdict
+    assert flight.vehicle.calls == [("takeoff", 10.0)]  # the command had already been dispatched
+    records = flight.records()
+    assert [(r["event"], r["verdict"], r["rule"]) for r in records] == [("proposal", "ALLOW", "ok")]
+
+
+# ---- faults ----
 
 
 def test_low_battery_denies_flight_but_rtl_still_works(airborne):
     airborne.vehicle.inject_low_battery(10.0)
     answer = airborne.call("propose_goto_ned", north_m=10, east_m=0, alt_m=10)
     assert (answer["verdict"], answer["rule"]) == ("DENY", "battery_floor")
-    assert airborne.call("trigger_rtl")["outcome"] == "completed"
+    assert airborne.call("trigger_rtl")["outcome"] == "rtl_mode_confirmed"
     assert airborne.vehicle.calls == [("takeoff", 10.0), ("rtl",)]
-    assert airborne.vehicle.armed is False
+    assert airborne.vehicle.mode == "RTL"
 
 
 def test_takeoff_is_denied_on_low_battery_bad_ekf_or_no_gps(tmp_path):
@@ -211,25 +326,82 @@ def test_lost_telemetry_fails_closed_and_rtl_is_still_sent(airborne):
     assert airborne.vehicle.calls == [("takeoff", 10.0), ("rtl",)]
 
 
+# ---- an approved grid is gated again before every leg ----
+
+
 def test_ekf_failure_in_the_middle_of_a_grid_aborts_to_rtl(airborne):
     # Leg 1 is 20 m at 2 m/s. The EKF fails 5 s into the mission, so the check before leg 2 says no.
     airborne.vehicle.inject_ekf_failure(at_clock_s=airborne.vehicle.clock_s + 5.0)
-    waypoints = [{"north_m": 20, "east_m": 0, "alt_m": 10}, {"north_m": 20, "east_m": 20, "alt_m": 10},
-                 {"north_m": 0, "east_m": 20, "alt_m": 10}]
+    waypoints = [waypoint(20, 0), waypoint(20, 20), waypoint(0, 20)]
     answer = airborne.call("propose_inspection_grid", waypoints=waypoints)
     assert answer["verdict"] == "ALLOW"  # the plan was valid when it was proposed
     assert answer["outcome"].startswith("aborted, RTL commanded (before waypoint 1: ekf_unhealthy")
+    assert answer["legs_flown"] == 1
     assert airborne.vehicle.calls == [("takeoff", 10.0), ("goto_ned", 20.0, 0.0, 10.0, 2.0), ("rtl",)]
-    assert airborne.records("outcome")[-1]["status"] == answer["outcome"]
+    outcome = airborne.records("outcome")[-1]
+    assert outcome["status"] == answer["outcome"]
+    trigger = outcome["abort_trigger_telemetry"]
+    assert (trigger["ekf_ok"], trigger["mode"], trigger["north_m"]) == (False, "GUIDED", 20.0)
+    assert outcome["telemetry"]["mode"] == "RTL"  # the state after the abort, next to the state that caused it
+    assert [(r["index"], r["verdict"], r["rule"]) for r in airborne.records("leg")] == [
+        (0, "ALLOW", "ok"), (1, "DENY", "ekf_unhealthy"),
+    ]
 
 
 def test_battery_reaching_the_floor_in_the_middle_of_a_grid_aborts_to_rtl(tmp_path):
     flight = Flight(tmp_path, FakeVehicle(battery_pct=25.6))
     assert flight.call("propose_takeoff", alt_m=5)["verdict"] == "ALLOW"  # 2 s climb: 25.5 % left
-    waypoints = [{"north_m": 30, "east_m": 0, "alt_m": 5}, {"north_m": 30, "east_m": 30, "alt_m": 5}]
-    answer = flight.call("propose_inspection_grid", waypoints=waypoints)  # leg 1 takes 15 s: 24.75 % left
+    answer = flight.call("propose_inspection_grid", waypoints=[waypoint(30, 0, 5), waypoint(30, 30, 5)])  # leg 1: 15 s
     assert answer["outcome"].startswith("aborted, RTL commanded (before waypoint 1: battery_floor")
     assert flight.vehicle.calls == [("takeoff", 5.0), ("goto_ned", 30.0, 0.0, 5.0, 2.0), ("rtl",)]
+    assert flight.records("outcome")[-1]["abort_trigger_telemetry"]["battery_pct"] == pytest.approx(24.75)
+
+
+def test_a_short_arrival_cannot_stretch_a_boundary_length_leg_past_the_step_limit(airborne):
+    # Planned: (0,0) -> (30,0) -> (30,40). The second leg is exactly 40 m, the step limit.
+    waypoints = [waypoint(30, 0), waypoint(30, 40)]
+    airborne.vehicle.arrival_shortfall_m = 0.5  # the vehicle stops at (29.5, 0): the real leg is 40.003 m
+    answer = airborne.call("propose_inspection_grid", waypoints=waypoints)
+    assert answer["verdict"] == "ALLOW"
+    assert answer["outcome"].startswith("aborted, RTL commanded (before waypoint 1: step_distance")
+    assert answer["legs_flown"] == 1
+    assert airborne.vehicle.calls == [("takeoff", 10.0), ("goto_ned", 30.0, 0.0, 10.0, 2.0), ("rtl",)]
+    legs = airborne.records("leg")
+    assert [(r["verdict"], r["rule"]) for r in legs] == [("ALLOW", "ok"), ("DENY", "step_distance")]
+    assert legs[1]["telemetry"]["north_m"] == pytest.approx(29.5)
+
+
+def test_the_same_boundary_grid_completes_when_the_arrival_is_exact(airborne):
+    answer = airborne.call("propose_inspection_grid", waypoints=[waypoint(30, 0), waypoint(30, 40)])
+    assert (answer["outcome"], answer["legs_flown"]) == ("completed", 2)
+
+
+@pytest.mark.parametrize("mode", ["LAND", "RTL", "BRAKE", "STABILIZE", "LOITER", "ALT_HOLD", "POSHOLD"])
+def test_abort_respects_a_failsafe_or_pilot_mode_and_sends_no_rtl(airborne, mode):
+    after_first_leg(airborne.vehicle, lambda: airborne.vehicle.inject_mode_change(mode))
+    answer = airborne.call("propose_inspection_grid", waypoints=[waypoint(20, 0), waypoint(20, 20)])
+    assert answer["outcome"].startswith(f"aborted, no RTL sent: vehicle is already in {mode} mode (before waypoint 1: flight_mode")
+    assert answer["legs_flown"] == 1
+    assert ("rtl",) not in airborne.vehicle.calls
+    assert airborne.vehicle.mode == mode
+    outcome = airborne.records("outcome")[-1]
+    assert outcome["abort_trigger_telemetry"]["mode"] == mode
+
+
+def test_abort_sends_no_rtl_to_a_disarmed_vehicle(airborne):
+    after_first_leg(airborne.vehicle, lambda: setattr(airborne.vehicle, "armed", False))
+    answer = airborne.call("propose_inspection_grid", waypoints=[waypoint(20, 0), waypoint(20, 20)])
+    assert answer["outcome"].startswith("aborted, no RTL sent: vehicle is disarmed (before waypoint 1: armed_state")
+    assert ("rtl",) not in airborne.vehicle.calls
+    assert airborne.records("outcome")[-1]["abort_trigger_telemetry"]["armed"] is False
+
+
+def test_abort_commands_rtl_when_the_vehicle_state_is_unknown(airborne):
+    after_first_leg(airborne.vehicle, airborne.vehicle.inject_telemetry_loss)
+    answer = airborne.call("propose_inspection_grid", waypoints=[waypoint(20, 0), waypoint(20, 20)])
+    assert answer["outcome"].startswith("aborted, RTL commanded (before waypoint 1: telemetry_missing")
+    assert airborne.vehicle.calls[-1] == ("rtl",)
+    assert airborne.records("outcome")[-1]["abort_trigger_telemetry"] is None
 
 
 def test_adapter_error_during_a_command_aborts_to_rtl(airborne):
@@ -241,6 +413,84 @@ def test_adapter_error_during_a_command_aborts_to_rtl(airborne):
     assert answer["verdict"] == "ALLOW"
     assert answer["outcome"].startswith("aborted, RTL commanded (adapter error: TimeoutError")
     assert airborne.vehicle.calls[-1] == ("rtl",)
+    assert airborne.records("outcome")[-1]["abort_trigger_telemetry"]["mode"] == "GUIDED"
+
+
+def test_adapter_error_inside_a_grid_reports_the_legs_already_flown(airborne):
+    after_first_leg(airborne.vehicle, lambda: setattr(airborne.vehicle, "goto_ned", None))
+    answer = airborne.call("propose_inspection_grid", waypoints=[waypoint(20, 0), waypoint(20, 20)])
+    assert answer["outcome"].startswith("aborted, RTL commanded (adapter error at waypoint 1: TypeError")
+    assert answer["legs_flown"] == 1
+
+
+# ---- one call at a time ----
+
+
+class OverlapDetector(FakeVehicle):
+    """Fails the test if two threads are ever inside the vehicle at the same time."""
+
+    def __init__(self):
+        super().__init__()
+        self.inside = 0
+        self.overlaps = 0
+
+    def _exclusive(self, method, *args):
+        self.inside += 1
+        if self.inside > 1:
+            self.overlaps += 1
+        time.sleep(0.001)
+        try:
+            return method(*args)
+        finally:
+            self.inside -= 1
+
+    def telemetry(self):
+        return self._exclusive(super().telemetry)
+
+    def goto_ned(self, *args):
+        return self._exclusive(super().goto_ned, *args)
+
+
+def test_concurrent_proposals_are_serialized_and_the_audit_chain_stays_intact(tmp_path):
+    vehicle = OverlapDetector()
+    vehicle.takeoff(10.0)
+    guard = Guard(vehicle, SafetyPolicy(), audit.AuditLog(tmp_path / "audit.jsonl"))
+    answers = []
+
+    def worker(number: int):
+        for step in range(5):
+            cmd = {"type": "goto_ned", "north_m": float(number), "east_m": float(step), "alt_m": 10.0, "speed_mps": 2.0}
+            answers.append(guard.propose("propose_goto_ned", cmd))
+            guard.telemetry()
+
+    threads = [threading.Thread(target=worker, args=(number,)) for number in range(8)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    assert vehicle.overlaps == 0
+    assert len(answers) == 40 and all(a["verdict"] == "ALLOW" and a["outcome"] == "completed" for a in answers)
+    records = audit.read(tmp_path / "audit.jsonl")
+    assert audit.verify(tmp_path / "audit.jsonl") == 80
+    assert [r["event"] for r in records] == ["proposal", "outcome"] * 40  # no proposal split from its outcome
+
+
+def test_concurrent_audit_appends_keep_the_chain_intact(tmp_path):
+    log = audit.AuditLog(tmp_path / "audit.jsonl")
+    threads = [
+        threading.Thread(target=lambda n=n: [log.append({"event": "note", "writer": n, "i": i}) for i in range(25)])
+        for n in range(8)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert audit.verify(tmp_path / "audit.jsonl") == 200
+    assert [r["seq"] for r in audit.read(tmp_path / "audit.jsonl")] == list(range(200))
+
+
+# ---- policy loading ----
 
 
 def test_a_custom_policy_is_reported_and_enforced(tmp_path):
@@ -251,20 +501,133 @@ def test_a_custom_policy_is_reported_and_enforced(tmp_path):
     assert flight.call("propose_goto_ned", north_m=16, east_m=0, alt_m=8)["rule"] == "geofence"
 
 
-def test_audit_chain_detects_an_edited_line_and_a_removed_line(airborne):
-    airborne.call("propose_goto_ned", north_m=200, east_m=0, alt_m=10)
-    assert audit.verify(airborne.audit_path) == 3
-    lines = airborne.audit_path.read_text(encoding="utf-8").splitlines()
+def test_policy_file_overrides_the_defaults(tmp_path):
+    path = tmp_path / "policy.json"
+    path.write_text('{"max_radius_m": 20, "max_speed_mps": 3.5, "max_waypoints": 5}', encoding="utf-8")
+    assert load_policy(path) == SafetyPolicy(max_radius_m=20, max_speed_mps=3.5, max_waypoints=5)
 
-    edited = [lines[0], lines[1], lines[2].replace('"DENY"', '"ALLOW"')]
-    airborne.audit_path.write_text("\n".join(edited) + "\n", encoding="utf-8")
-    assert audit.verify(airborne.audit_path) == 3  # the last line has no successor to expose it yet
-    airborne.audit_path.write_text("\n".join([lines[0].replace("ALLOW", "DENY"), *lines[1:]]) + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="line 2"):
-        audit.verify(airborne.audit_path)
-    airborne.audit_path.write_text("\n".join([lines[0], lines[2]]) + "\n", encoding="utf-8")
-    with pytest.raises(ValueError, match="line 2"):
-        audit.verify(airborne.audit_path)
+
+@pytest.mark.parametrize("text,message", [
+    ('{"max_radius_m": NaN}', "NaN"),
+    ('{"max_radius_m": Infinity}', "Infinity"),
+    ('{"max_alt_m": -Infinity}', "-Infinity"),
+    ('{"max_radius_m": 1e999}', "finite"),
+    ('{"max_radius": 50}', "unknown keys: max_radius"),
+    ('{"max_radius_m": 50, "disable_gate": true}', "unknown keys: disable_gate"),
+    ('{"max_radius_m": true}', "finite number"),
+    ('{"max_waypoints": true}', "integers"),
+    ('{"max_radius_m": "50"}', "finite number"),
+    ('{"max_radius_m": null}', "finite number"),
+    ('{"max_radius_m": 0}', "greater than zero"),
+    ('{"max_speed_mps": -1}', "speed range"),
+    ('{"min_speed_mps": 0}', "speed range"),
+    ('{"min_alt_m": 40}', "min_alt_m"),
+    ('{"min_battery_pct": 101}', "min_battery_pct"),
+    ('{"min_gps_fix": 9}', "min_gps_fix"),
+    ('[50]', "one JSON object"),
+    ('{"max_radius_m": 50', "Expecting"),
+])
+def test_a_doubtful_policy_file_stops_the_server_at_startup(tmp_path, text, message):
+    path = tmp_path / "policy.json"
+    path.write_text(text, encoding="utf-8")
+    with pytest.raises(ValueError, match=message):
+        load_policy(path)
+
+
+def test_build_server_refuses_an_invalid_policy(tmp_path):
+    with pytest.raises(ValueError, match="invalid safety policy"):
+        build_server(FakeVehicle(), SafetyPolicy(max_radius_m=float("inf")), tmp_path / "audit.jsonl")
+    assert not (tmp_path / "audit.jsonl").exists()
+
+
+# ---- loopback-only connection strings ----
+
+
+@pytest.mark.parametrize("url", [
+    "udpin:127.0.0.1:14550", "udp:127.0.0.1:14550", "udpout:127.0.0.1:14551", "tcp:127.0.0.1:5760",
+    "tcpin:localhost:5762", "udpin:localhost:1", "tcp:127.0.0.1:65535",
+])
+def test_loopback_endpoints_are_accepted(url):
+    assert require_loopback_url(url) == url
+
+
+@pytest.mark.parametrize("url", [
+    "/dev/ttyUSB0", "/dev/ttyACM0", "/dev/tty.usbmodem1", "COM3", "com7", "serial:/dev/ttyUSB0:57600",
+    "udpin:0.0.0.0:14550", "udpin:192.168.1.10:14550", "udpout:10.0.0.5:14550", "tcp:example.com:5760",
+    "udpin:127.0.0.2:14550", "udpin:127.0.0.1.example.com:14550", "tcp:localhost.example.com:5760",
+    "udpin:[::1]:14550", "udpin:127.0.0.1", "udpin:127.0.0.1:0", "udpin:127.0.0.1:65536", "udpin:127.0.0.1:port",
+    "udpin:127.0.0.1:14550 ", " udpin:127.0.0.1:14550", "udpin:127.0.0.1:14550\n", "UDPIN:127.0.0.1:14550",
+    "udpin:127.0.0.1:14550,udpout:10.0.0.5:14550", "udpbcast:127.0.0.1:14550", "mcast:", "", None, 14550,
+])
+def test_serial_ports_and_remote_hosts_are_refused(url):
+    with pytest.raises(ValueError, match="refusing MAVLink endpoint"):
+        require_loopback_url(url)
+
+
+def test_the_command_line_refuses_a_non_loopback_vehicle_before_connecting(monkeypatch, tmp_path):
+    arguments = ["sitl-mcp-guard", "--backend", "sitl", "--connect", "/dev/ttyUSB0", "--audit", str(tmp_path / "a.jsonl")]
+    monkeypatch.setattr(sys, "argv", arguments)
+    with pytest.raises(ValueError, match="refusing MAVLink endpoint '/dev/ttyUSB0'"):
+        server.main()
+    assert not (tmp_path / "a.jsonl").exists()
+
+
+# ---- audit log ----
+
+
+def test_audit_chain_detects_edited_removed_and_reordered_lines(airborne):
+    airborne.call("propose_goto_ned", north_m=200, east_m=0, alt_m=10)
+    airborne.call("propose_goto_ned", north_m=10, east_m=0, alt_m=10)
+    path = airborne.audit_path
+    assert audit.verify(path) == 5
+    lines = path.read_text(encoding="utf-8").splitlines()
+
+    def rewrite(new_lines):
+        path.write_bytes(("\n".join(new_lines) + "\n").encode("utf-8"))
+
+    rewrite([lines[0].replace("ALLOW", "DENY"), *lines[1:]])
+    with pytest.raises(ValueError, match="broken at line 2"):
+        audit.verify(path)
+    rewrite([lines[0], *lines[2:]])  # one line removed from the middle
+    with pytest.raises(ValueError, match="broken at line 2"):
+        audit.verify(path)
+    rewrite([lines[0], lines[2], lines[1], *lines[3:]])  # two lines swapped
+    with pytest.raises(ValueError, match="broken at line 2"):
+        audit.verify(path)
+    rewrite(lines[1:])  # the first line removed
+    with pytest.raises(ValueError, match="broken at line 1"):
+        audit.verify(path)
+    rewrite(lines)
+    assert audit.verify(path) == 5
+
+
+def test_audit_chain_cannot_see_a_cut_off_tail_without_the_head_hash(airborne):
+    airborne.call("propose_goto_ned", north_m=10, east_m=0, alt_m=10)
+    path = airborne.audit_path
+    count, head = audit.scan(path)
+    lines = path.read_text(encoding="utf-8").splitlines()
+    path.write_bytes(("\n".join(lines[:-2]) + "\n").encode("utf-8"))
+    shorter_count, shorter_head = audit.scan(path)  # still a valid chain: this is the documented limit
+    assert (shorter_count, count) == (2, 4)
+    assert shorter_head != head  # a head hash recorded elsewhere does expose the cut
+
+
+@pytest.mark.parametrize("damage,message", [
+    (lambda data: data[:-1], "does not end with a newline"),
+    (lambda data: data + b'{"seq": 2', "does not end with a newline"),
+    (lambda data: data + b"[1, 2, 3]\n", "line 3 is not a JSON object"),
+    (lambda data: data + b'"just a string"\n', "line 3 is not a JSON object"),
+    (lambda data: data + b"not json\n", "line 3 is not valid JSON"),
+    (lambda data: data + b"\n", "line 3 is not valid JSON"),
+    (lambda data: data.replace(b"\n", b"\r\n"), "broken at line 2"),
+])
+def test_a_damaged_audit_file_is_refused_by_verify_and_by_a_new_writer(airborne, damage, message):
+    path = airborne.audit_path
+    path.write_bytes(damage(path.read_bytes()))
+    with pytest.raises(ValueError, match=message):
+        audit.verify(path)
+    with pytest.raises(ValueError, match=message):
+        audit.AuditLog(path)  # a writer must not append to a file it cannot trust
 
 
 def test_audit_log_is_appended_across_server_restarts(tmp_path):
@@ -274,3 +637,24 @@ def test_audit_log_is_appended_across_server_restarts(tmp_path):
     second.call("propose_goto_ned", north_m=10, east_m=0, alt_m=10)
     assert [r["seq"] for r in second.records()] == [0, 1, 2, 3]
     assert audit.verify(second.audit_path) == 4
+
+
+def test_audit_verify_command(airborne, capsys):
+    path = str(airborne.audit_path)
+    count, head = audit.scan(path)
+    assert audit.main(["verify", path]) == 0
+    assert capsys.readouterr().out.strip() == f"OK: {path}: {count} records, chain intact, head sha256 {head}"
+
+    airborne.audit_path.write_bytes(airborne.audit_path.read_bytes()[:-1])
+    assert audit.main(["verify", path]) == 1
+    assert "FAILED" in capsys.readouterr().err
+    assert audit.main(["verify", str(airborne.audit_path) + ".missing"]) == 1
+    assert audit.main(["verify"]) == 2
+    assert audit.main(["check", path]) == 2
+
+
+def test_audit_verify_runs_as_a_module(airborne):
+    command = [sys.executable, "-m", "sitl_mcp_guard.audit", "verify", str(airborne.audit_path)]
+    done = subprocess.run(command, capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.startswith("OK: ") and "2 records" in done.stdout

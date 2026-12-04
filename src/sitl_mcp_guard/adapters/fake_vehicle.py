@@ -1,8 +1,9 @@
 """Deterministic offline stand-in for an ArduPilot copter. No clock, no randomness, no I/O.
 
-Commands finish at once and move a simulated clock forward by the time the move
-would take, which drains the battery. Faults can be injected now or at a later
-simulated time, so a test can make one appear in the middle of a mission.
+takeoff and goto_ned finish at once and move a simulated clock forward by the time the
+move would take, which drains the battery. rtl only switches the mode, like the SITL
+adapter: call complete_rtl() to simulate the flight home and the landing. Faults can be
+injected now or at a later simulated time, so a test can make one appear mid-mission.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ class FakeVehicle:
         self.gps_fix = 3
         self.age_s = 0.0
         self.clock_s = 0.0
+        self.arrival_shortfall_m = 0.0  # a goto stops this far before its target, like a real arrival tolerance
         self.calls: list[tuple] = []  # every command the adapter was asked to run
         self._ekf_fails_at_s: float | None = None
         self._telemetry_lost = False
@@ -50,13 +52,27 @@ class FakeVehicle:
 
     def goto_ned(self, north_m: float, east_m: float, alt_m: float, speed_mps: float) -> None:
         self.calls.append(("goto_ned", north_m, east_m, alt_m, speed_mps))
-        distance = math.dist((north_m, east_m, alt_m), (self.north_m, self.east_m, self.alt_m))
-        self._advance(distance / speed_mps)
-        self.north_m, self.east_m, self.alt_m = north_m, east_m, alt_m
+        if self.mode != "GUIDED":
+            raise RuntimeError("vehicle is not in GUIDED mode")
+        here = (self.north_m, self.east_m, self.alt_m)
+        distance = math.dist((north_m, east_m, alt_m), here)
+        flown = max(0.0, distance - self.arrival_shortfall_m)
+        self._advance(flown / speed_mps)
+        if flown == distance:
+            self.north_m, self.east_m, self.alt_m = north_m, east_m, alt_m
+        else:
+            fraction = flown / distance
+            self.north_m, self.east_m, self.alt_m = (
+                start + fraction * (end - start) for start, end in zip(here, (north_m, east_m, alt_m))
+            )
 
-    def rtl(self) -> None:
+    def rtl(self) -> str:
         self.calls.append(("rtl",))
         self.mode = "RTL"
+        return "rtl_mode_confirmed"
+
+    def complete_rtl(self) -> None:
+        """Simulate what the autopilot does after the mode switch: fly home, land, disarm."""
         self._advance(math.hypot(self.north_m, self.east_m) / self.RTL_SPEED_MPS + self.alt_m / self.CLIMB_MPS)
         self.north_m = self.east_m = self.alt_m = 0.0
         self.armed = False
@@ -76,6 +92,10 @@ class FakeVehicle:
 
     def inject_telemetry_loss(self) -> None:
         self._telemetry_lost = True
+
+    def inject_mode_change(self, mode: str) -> None:
+        """A failsafe or a pilot took over: the vehicle is now in another flight mode."""
+        self.mode = mode
 
     def _advance(self, seconds: float) -> None:
         self.clock_s += seconds

@@ -1,0 +1,416 @@
+"""SitlMavlinkVehicle against a fake MAVLink link: no simulator, no sockets, no real time.
+
+The real pymavlink constants and mode tables are used. Only the connection object and
+the clock are replaced, so these tests pin down what the adapter sends and how it
+reads what comes back.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import deque
+
+import pytest
+
+from sitl_mcp_guard.adapters import sitl_mavlink
+from sitl_mcp_guard.adapters.sitl_mavlink import EKF_REQUIRED, M_PER_E7_DEG, SitlMavlinkVehicle
+from sitl_mcp_guard.safety_gate import evaluate
+
+mavlink = sitl_mavlink.mavlink
+HOME_LAT, HOME_LON = -353632610, 1491652300
+HEALTHY_EKF = 831
+MODES = {"STABILIZE": 0, "GUIDED": 4, "RTL": 6, "LAND": 9}
+ACCEPTED, FAILED = mavlink.MAV_RESULT_ACCEPTED, mavlink.MAV_RESULT_FAILED
+ARM, SET_MODE = mavlink.MAV_CMD_COMPONENT_ARM_DISARM, mavlink.MAV_CMD_DO_SET_MODE
+TAKEOFF, SPEED = mavlink.MAV_CMD_NAV_TAKEOFF, mavlink.MAV_CMD_DO_CHANGE_SPEED
+
+
+class Message:
+    def __init__(self, kind: str, system: int = 1, component: int = 1, **fields):
+        self._kind, self._system, self._component = kind, system, component
+        self.__dict__.update(fields)
+
+    def get_type(self):
+        return self._kind
+
+    def get_srcSystem(self):
+        return self._system
+
+    def get_srcComponent(self):
+        return self._component
+
+
+class Clock:
+    """Replaces the time module inside the adapter. Time only moves when the fake link is read."""
+
+    def __init__(self):
+        self.now = 1000.0
+
+    def monotonic(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class FakeLink:
+    """Stands in for the pymavlink connection and for a simple, obedient autopilot behind it."""
+
+    target_system, target_component = 1, 1
+
+    def __init__(self, clock: Clock):
+        self.clock = clock
+        self.mav = self
+        self.inbox: deque = deque()
+        self.sent: list[tuple] = []
+        self.armed, self.custom_mode = False, MODES["STABILIZE"]
+        self.lat, self.lon, self.relative_alt_mm = HOME_LAT, HOME_LON, 0
+        self.battery, self.ekf_flags, self.fix_type = 100, HEALTHY_EKF, 6
+        self.send_home = True
+        self.obeys_targets = True
+        self.results: dict[int, list[int]] = {}  # command id -> results for the next ACKs (default: accepted)
+        self.silent: set[int] = set()  # command ids that never get an ACK
+        self.before_ack: dict[int, list[Message]] = {}  # extra messages queued ahead of a command's ACK
+        self.after: dict[int, object] = {}  # command id -> callable run once the command took effect
+        self.extra_state: list[Message] = []  # extra messages mixed into every telemetry round
+        self.before_version: list[Message] = []  # extra messages queued ahead of the AUTOPILOT_VERSION reply
+        self.flood = False  # True: there is always one more stale message waiting
+
+    # -- what the adapter calls --
+
+    def wait_heartbeat(self, timeout=None):
+        return self._heartbeat()
+
+    def mode_mapping(self):
+        return MODES
+
+    def recv_match(self, type=None, blocking=False, timeout=None):
+        self.clock.now += 0.001
+        if self.flood and not blocking:
+            self.clock.now += 0.01
+            return Message("STATUSTEXT", text="stale")
+        wanted = None if type is None else ([type] if isinstance(type, str) else list(type))
+        if blocking and not self.inbox:
+            self.inbox.extend(self._state())
+        while self.inbox:
+            message = self.inbox.popleft()
+            if wanted is None or message.get_type() in wanted:
+                return message
+        if blocking:
+            self.clock.now += timeout or 0.0
+        return None
+
+    def command_long_send(self, system, component, command, confirmation, *params):
+        self.sent.append(("command", command, params))
+        result = self.results.get(command, []).pop(0) if self.results.get(command) else ACCEPTED
+        if result == ACCEPTED:
+            if command == SET_MODE:
+                self.custom_mode = int(params[1])
+            elif command == ARM:
+                self.armed = params[0] == 1
+            elif command == TAKEOFF:
+                self.relative_alt_mm = int(params[6] * 1000)
+            elif command == mavlink.MAV_CMD_REQUEST_MESSAGE:
+                version = (4 << 24) | (7 << 16) | (2 << 8)
+                git_hash = [ord(c) for c in "fb773567"]
+                self.inbox.extend(self.before_version)
+                self.inbox.append(Message("AUTOPILOT_VERSION", flight_sw_version=version, flight_custom_version=git_hash))
+            if command in self.after:
+                self.after.pop(command)()
+        self.inbox.extend(self.before_ack.pop(command, []))
+        if command not in self.silent:
+            self.inbox.append(Message("COMMAND_ACK", command=command, result=result))
+
+    def set_position_target_global_int_send(self, time_ms, system, component, frame, mask, lat, lon, alt, *rest):
+        self.sent.append(("target", lat, lon, alt, frame, mask))
+        if self.obeys_targets:
+            self.lat, self.lon, self.relative_alt_mm = lat, lon, int(alt * 1000)
+
+    # -- the simulated vehicle --
+
+    def _heartbeat(self, **source):
+        base_mode = mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED | (mavlink.MAV_MODE_FLAG_SAFETY_ARMED if self.armed else 0)
+        return Message("HEARTBEAT", type=mavlink.MAV_TYPE_QUADROTOR, autopilot=mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA,
+                       base_mode=base_mode, custom_mode=self.custom_mode, **source)
+
+    def _state(self):
+        messages = [
+            self._heartbeat(),
+            Message("GLOBAL_POSITION_INT", lat=self.lat, lon=self.lon, relative_alt=self.relative_alt_mm, vx=300, vy=0),
+            Message("SYS_STATUS", battery_remaining=self.battery),
+            Message("EKF_STATUS_REPORT", flags=self.ekf_flags),
+            Message("GPS_RAW_INT", fix_type=self.fix_type),
+        ]
+        if self.send_home:
+            messages.append(Message("HOME_POSITION", latitude=HOME_LAT, longitude=HOME_LON))
+        return messages + self.extra_state
+
+    def commands(self) -> list[int]:
+        return [entry[1] for entry in self.sent if entry[0] == "command"]
+
+
+@pytest.fixture
+def clock(monkeypatch) -> Clock:
+    clock = Clock()
+    monkeypatch.setattr(sitl_mavlink, "time", clock)
+    return clock
+
+
+@pytest.fixture
+def link(clock, monkeypatch) -> FakeLink:
+    link = FakeLink(clock)
+    monkeypatch.setattr(sitl_mavlink.mavutil, "mavlink_connection", lambda url, source_system: link)
+    return link
+
+
+@pytest.fixture
+def vehicle(link) -> SitlMavlinkVehicle:
+    return SitlMavlinkVehicle("udpin:127.0.0.1:14550")
+
+
+@pytest.fixture
+def flying(vehicle, link) -> SitlMavlinkVehicle:
+    vehicle.telemetry()  # learns the home position, as the guard always does before a command
+    vehicle.takeoff(10.0)
+    link.sent.clear()
+    return vehicle
+
+
+# ---- connection ----
+
+
+@pytest.mark.parametrize("url", ["/dev/ttyUSB0", "COM3", "udpin:0.0.0.0:14550", "tcp:192.168.1.20:5760", "udpout:example.com:14550"])
+def test_a_serial_port_or_remote_host_is_refused_before_any_connection(url, monkeypatch):
+    opened = []
+    monkeypatch.setattr(sitl_mavlink.mavutil, "mavlink_connection", lambda *args, **kwargs: opened.append(args))
+    with pytest.raises(ValueError, match="refusing MAVLink endpoint"):
+        SitlMavlinkVehicle(url)
+    assert opened == []
+
+
+def test_connect_requests_the_telemetry_streams_and_reads_the_firmware(vehicle, link):
+    intervals = [entry[2][0] for entry in link.sent if entry[1] == mavlink.MAV_CMD_SET_MESSAGE_INTERVAL]
+    assert intervals == [mavlink.MAVLINK_MSG_ID_GLOBAL_POSITION_INT, mavlink.MAVLINK_MSG_ID_SYS_STATUS,
+                         mavlink.MAVLINK_MSG_ID_EKF_STATUS_REPORT, mavlink.MAVLINK_MSG_ID_GPS_RAW_INT,
+                         mavlink.MAVLINK_MSG_ID_HOME_POSITION]
+    assert vehicle.firmware == "ArduPilot 4.7.2 (fb773567)"
+
+
+def test_firmware_from_another_system_is_ignored(link):
+    foreign = [ord("x")] * 8
+    link.before_version = [
+        Message("AUTOPILOT_VERSION", system=42, flight_sw_version=(9 << 24), flight_custom_version=foreign),
+        Message("AUTOPILOT_VERSION", component=191, flight_sw_version=(8 << 24), flight_custom_version=foreign),
+    ]
+    assert SitlMavlinkVehicle("udpin:127.0.0.1:14550").firmware == "ArduPilot 4.7.2 (fb773567)"
+
+
+def test_firmware_is_none_when_the_vehicle_does_not_answer(link):
+    link.before_version = [Message("AUTOPILOT_VERSION", system=42, flight_sw_version=(9 << 24), flight_custom_version=[0] * 8)]
+    link.results[mavlink.MAV_CMD_REQUEST_MESSAGE] = [FAILED]  # refused: no reply from this vehicle at all
+    assert SitlMavlinkVehicle("udpin:127.0.0.1:14550").firmware is None
+
+
+# ---- telemetry decoding ----
+
+
+def test_healthy_telemetry_passes_the_gate(vehicle):
+    state = vehicle.telemetry()
+    assert state == {
+        "north_m": 0.0, "east_m": 0.0, "alt_m": 0.0, "battery_pct": 100.0, "ekf_ok": True, "gps_fix": 6,
+        "armed": False, "mode": "STABILIZE", "firmware": "ArduPilot 4.7.2 (fb773567)",
+        "max_goto_ground_speed_mps": 0.0, "age_s": state["age_s"],
+    }
+    assert 0 <= state["age_s"] < 0.1
+    assert evaluate({"type": "takeoff", "alt_m": 10.0}, state).allowed is True
+
+
+def test_north_east_conversion_and_its_inverse(vehicle):
+    vehicle.telemetry()
+    assert vehicle._north_east(HOME_LAT + 1000, HOME_LON) == (pytest.approx(11.131884502145034), 0.0)
+    east_scale = M_PER_E7_DEG * math.cos(math.radians(HOME_LAT * 1e-7))
+    assert vehicle._north_east(HOME_LAT, HOME_LON + 1000) == (0.0, pytest.approx(1000 * east_scale))
+    assert east_scale == pytest.approx(0.0090785, abs=1e-6)  # a degree of longitude is shorter at 35 degrees south
+    for north, east in [(15.0, 15.0), (-49.9, 0.3), (0.0, -50.0), (30.0, 40.0)]:
+        lat, lon = vehicle._lat_lon(north, east)
+        assert isinstance(lat, int) and isinstance(lon, int)
+        assert vehicle._north_east(lat, lon) == (pytest.approx(north, abs=0.01), pytest.approx(east, abs=0.01))
+    assert vehicle._lat_lon(0.0, 0.0) == (HOME_LAT, HOME_LON)
+
+
+@pytest.mark.parametrize("flags,ok", [
+    (HEALTHY_EKF, True),
+    (EKF_REQUIRED, True),
+    (HEALTHY_EKF & ~mavlink.EKF_ATTITUDE, False),
+    (HEALTHY_EKF & ~mavlink.EKF_VELOCITY_HORIZ, False),
+    (HEALTHY_EKF & ~mavlink.EKF_POS_HORIZ_ABS, False),
+    (HEALTHY_EKF & ~mavlink.EKF_POS_VERT_ABS, False),
+    (HEALTHY_EKF | mavlink.EKF_CONST_POS_MODE, False),
+    (HEALTHY_EKF | mavlink.EKF_UNINITIALIZED, False),
+    (mavlink.EKF_PRED_POS_HORIZ_ABS | mavlink.EKF_PRED_POS_HORIZ_REL, False),
+    (0, False),
+])
+def test_ekf_flags_are_decoded(vehicle, link, flags, ok):
+    link.ekf_flags = flags
+    assert vehicle.telemetry()["ekf_ok"] is ok
+
+
+def test_unknown_battery_is_reported_as_none_and_denied_by_the_gate(vehicle, link):
+    link.battery = -1  # MAVLink: the autopilot does not know the remaining charge
+    state = vehicle.telemetry()
+    assert state["battery_pct"] is None
+    assert evaluate({"type": "takeoff", "alt_m": 10.0}, state).rule == "telemetry_missing"
+
+
+def test_a_missing_message_leaves_position_and_age_unknown(vehicle, link):
+    link.send_home = False
+    state = vehicle.telemetry()
+    assert (state["north_m"], state["east_m"], state["age_s"]) == (None, None, None)
+    assert evaluate({"type": "takeoff", "alt_m": 10.0}, state).rule == "telemetry_missing"
+
+
+def test_messages_from_another_system_or_component_are_ignored(vehicle, link):
+    link.armed = False
+    link.extra_state = [
+        link._heartbeat(system=9),  # another vehicle on the link
+        Message("HEARTBEAT", component=191, type=mavlink.MAV_TYPE_ONBOARD_CONTROLLER, autopilot=8,
+                base_mode=mavlink.MAV_MODE_FLAG_SAFETY_ARMED | 1, custom_mode=MODES["GUIDED"]),
+        Message("SYS_STATUS", system=9, battery_remaining=3),
+    ]
+    link.extra_state[0].base_mode |= mavlink.MAV_MODE_FLAG_SAFETY_ARMED
+    state = vehicle.telemetry()
+    assert (state["armed"], state["mode"], state["battery_pct"]) == (False, "STABILIZE", 100.0)
+
+
+def test_fresh_gives_up_at_its_deadline_when_stale_messages_never_stop(vehicle, link, clock):
+    link.flood = True
+    start = clock.now
+    assert vehicle._fresh(("HEARTBEAT",), timeout_s=1.0) == {}
+    assert 1.0 <= clock.now - start < 1.1  # the drain counted against the deadline: no extra wait after it
+    assert vehicle.telemetry()["age_s"] is None
+
+
+# ---- commands and ACKs ----
+
+
+def test_a_refused_command_raises_and_a_missing_ack_times_out(vehicle, link):
+    link.results[SPEED] = [FAILED]
+    with pytest.raises(RuntimeError, match=f"refused command {SPEED}"):
+        vehicle._command(SPEED, 1, 3.0, -1)
+    link.silent.add(SPEED)
+    with pytest.raises(TimeoutError, match="no COMMAND_ACK"):
+        vehicle._command(SPEED, 1, 3.0, -1)
+
+
+def test_a_stale_ack_from_an_earlier_command_is_dropped_before_sending(vehicle, link):
+    link.inbox.append(Message("COMMAND_ACK", command=SPEED, result=FAILED))  # left over, never read
+    vehicle._command(SPEED, 1, 3.0, -1)  # must be judged by its own ACK only
+    assert link.commands()[-1] == SPEED
+
+
+def test_an_ack_from_another_system_or_component_does_not_answer_the_command(vehicle, link):
+    link.before_ack[SPEED] = [
+        Message("COMMAND_ACK", system=9, command=SPEED, result=FAILED),
+        Message("COMMAND_ACK", component=191, command=SPEED, result=FAILED),
+        Message("COMMAND_ACK", command=ARM, result=FAILED),  # right sender, different command
+    ]
+    vehicle._command(SPEED, 1, 3.0, -1)
+
+    link.silent.add(SPEED)
+    link.before_ack[SPEED] = [Message("COMMAND_ACK", system=9, command=SPEED, result=ACCEPTED)]
+    with pytest.raises(TimeoutError):
+        vehicle._command(SPEED, 1, 3.0, -1)
+
+
+# ---- takeoff ----
+
+
+def test_takeoff_sets_guided_arms_revalidates_and_then_climbs(vehicle, link):
+    vehicle.telemetry()
+    link.sent.clear()
+    vehicle.takeoff(10.0)
+    assert link.commands() == [SET_MODE, ARM, TAKEOFF]
+    assert link.sent[0][2][:2] == (mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, MODES["GUIDED"])
+    assert link.sent[2][2][6] == 10.0
+    assert (link.armed, link.relative_alt_mm) == (True, 10000)
+
+
+def test_a_refused_arm_is_retried(vehicle, link):
+    vehicle.telemetry()
+    link.results[ARM] = [FAILED, FAILED]
+    vehicle.takeoff(10.0)
+    assert link.commands().count(ARM) == 3 and link.armed is True
+
+
+@pytest.mark.parametrize("fault,rule", [
+    (lambda link: setattr(link, "battery", 10), "battery_floor"),
+    (lambda link: setattr(link, "ekf_flags", 0), "ekf_unhealthy"),
+    (lambda link: setattr(link, "fix_type", 1), "gps_fix"),
+    (lambda link: setattr(link, "send_home", False), "telemetry_missing"),
+])
+def test_takeoff_stops_without_climbing_when_health_fails_after_arming(vehicle, link, fault, rule):
+    vehicle.telemetry()
+    link.sent.clear()
+    link.after[ARM] = lambda: fault(link)
+    with pytest.raises(RuntimeError, match=f"takeoff stopped after arming, no climb commanded: {rule}"):
+        vehicle.takeoff(10.0)
+    assert TAKEOFF not in link.commands()
+    assert link.sent[-1][1:] == (ARM, (0, 0, 0, 0, 0, 0, 0))  # disarmed again
+    assert (link.armed, link.relative_alt_mm) == (False, 0)
+
+
+def test_takeoff_stops_when_the_mode_changed_after_arming(vehicle, link):
+    vehicle.telemetry()
+    link.after[ARM] = lambda: setattr(link, "custom_mode", MODES["LAND"])
+    with pytest.raises(RuntimeError, match="no climb commanded: flight_mode"):
+        vehicle.takeoff(10.0)
+    assert TAKEOFF not in link.commands()
+
+
+# ---- goto and RTL ----
+
+
+def test_goto_sends_the_position_target_before_the_speed(flying, link):
+    """Regression for the first SITL run: a speed sent before the first target is discarded by Copter."""
+    flying.goto_ned(15.0, 0.0, 10.0, 3.0)
+    assert [entry[0] for entry in link.sent] == ["target", "command"]
+    kind, lat, lon, alt, frame, mask = link.sent[0]
+    assert (lat, lon, alt) == (*flying._lat_lon(15.0, 0.0), 10.0)
+    assert frame == mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT and mask == sitl_mavlink.POSITION_ONLY
+    assert link.sent[1][1:] == (SPEED, (1, 3.0, -1, 0, 0, 0, 0))
+    assert flying.telemetry()["north_m"] == pytest.approx(15.0, abs=0.01)
+    assert flying.max_goto_ground_speed_mps == 3.0
+
+
+def test_goto_is_refused_outside_guided_and_sends_nothing(flying, link):
+    link.custom_mode = MODES["RTL"]
+    with pytest.raises(RuntimeError, match="not in GUIDED"):
+        flying.goto_ned(15.0, 0.0, 10.0, 3.0)
+    assert link.sent == []
+
+
+def test_goto_that_never_arrives_times_out(flying, link):
+    link.obeys_targets = False
+    with pytest.raises(TimeoutError, match="waiting for arrival"):
+        flying.goto_ned(15.0, 0.0, 10.0, 3.0)
+
+
+@pytest.mark.parametrize("north,speed,expected", [
+    (40.0, 0.1, 120.0),  # 1015 s by the formula: capped
+    (40.0, 1.0, 115.0),
+    (15.0, 3.0, 27.5),
+    (0.0, 5.0, 15.0),  # already there: the floor
+])
+def test_goto_wait_is_capped_by_max_move_timeout(flying, link, monkeypatch, north, speed, expected):
+    waits = []
+    monkeypatch.setattr(SitlMavlinkVehicle, "_wait_for", staticmethod(lambda what, condition, timeout_s: waits.append(timeout_s)))
+    flying.goto_ned(north, 0.0, 10.0, speed)
+    assert waits == [pytest.approx(expected, abs=0.05)]
+    assert SitlMavlinkVehicle.max_move_timeout_s == 120.0
+
+
+def test_rtl_switches_mode_and_returns_without_waiting_for_the_landing(flying, link):
+    assert flying.rtl() == "rtl_mode_confirmed"
+    assert link.custom_mode == MODES["RTL"]
+    assert (link.armed, link.relative_alt_mm) == (True, 10000)  # still in the air
+    assert link.commands() == [SET_MODE]
