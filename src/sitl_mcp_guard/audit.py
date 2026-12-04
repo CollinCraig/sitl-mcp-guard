@@ -35,6 +35,10 @@ def _plain(value):
     return repr(value)
 
 
+def _reject_constant(name: str):
+    raise ValueError(f"{name} is not standard JSON")
+
+
 class AuditLog:
     def __init__(self, path):
         self.path = Path(path)
@@ -45,9 +49,10 @@ class AuditLog:
     def append(self, record: dict) -> None:
         with self._lock:  # one writer at a time, so seq and prev_sha256 stay in step with the file
             entry = {
+                **_plain(record),
+                # Chain fields go last, so a record that carries the same keys cannot replace them.
                 "seq": self._count,
                 "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                **_plain(record),
                 "prev_sha256": self._head,
             }
             line = json.dumps(entry, sort_keys=True, allow_nan=False)
@@ -77,12 +82,14 @@ def scan(path) -> tuple[int, str]:
     lines = data.split(b"\n")[:-1]
     for number, line in enumerate(lines, start=1):
         try:
-            entry = json.loads(line)
+            entry = json.loads(line, parse_constant=_reject_constant)
         except ValueError as exc:
             raise ValueError(f"audit line {number} is not valid JSON: {exc}") from None
         if not isinstance(entry, dict):
             raise ValueError(f"audit line {number} is not a JSON object")
-        if entry.get("prev_sha256") != head or entry.get("seq") != number - 1:
+        if type(entry.get("seq")) is not int:  # true == 1 and 1.0 == 1 in Python: only a real integer counts
+            raise ValueError(f"audit line {number} has no integer seq")
+        if entry.get("prev_sha256") != head or entry["seq"] != number - 1:
             raise ValueError(f"audit chain is broken at line {number}")
         head = hashlib.sha256(line).hexdigest()
     return len(lines), head

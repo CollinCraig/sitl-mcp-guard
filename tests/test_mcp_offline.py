@@ -77,6 +77,18 @@ def after_first_leg(vehicle: FakeVehicle, change) -> None:
     vehicle.goto_ned = goto_then_change
 
 
+def script_telemetry(vehicle: FakeVehicle, *overrides: dict) -> None:
+    """The next telemetry reads return the real state with these fields replaced, one dict per read."""
+    original = vehicle.telemetry
+    queue = list(overrides)
+
+    def scripted():
+        state = original()
+        return {**state, **queue.pop(0)} if queue else state
+
+    vehicle.telemetry = scripted
+
+
 # ---- tools and the happy path ----
 
 
@@ -404,6 +416,41 @@ def test_abort_commands_rtl_when_the_vehicle_state_is_unknown(airborne):
     assert airborne.records("outcome")[-1]["abort_trigger_telemetry"] is None
 
 
+def test_a_stale_trigger_is_rechecked_and_a_fresh_land_mode_is_respected(airborne):
+    # Before leg 2 the telemetry is stale and still says GUIDED. A new read is fresh and says LAND.
+    stale, land = {"age_s": 30.0}, {"mode": "LAND"}
+    after_first_leg(airborne.vehicle, lambda: script_telemetry(airborne.vehicle, stale, land, land))
+    answer = airborne.call("propose_inspection_grid", waypoints=[waypoint(20, 0), waypoint(20, 20)])
+    assert answer["outcome"].startswith("aborted, no RTL sent: vehicle is already in LAND mode (before waypoint 1: telemetry_stale")
+    assert ("rtl",) not in airborne.vehicle.calls
+    assert set(answer) == {"verdict", "rule", "reason", "outcome", "legs_flown"}
+    outcome = airborne.records("outcome")[-1]
+    assert (outcome["abort_trigger_telemetry"]["age_s"], outcome["abort_trigger_telemetry"]["mode"]) == (30.0, "GUIDED")
+    assert (outcome["abort_recheck_telemetry"]["age_s"], outcome["abort_recheck_telemetry"]["mode"]) == (0.0, "LAND")
+
+
+def test_a_stale_trigger_is_rechecked_and_rtl_is_sent_when_still_armed_in_guided(airborne):
+    after_first_leg(airborne.vehicle, lambda: script_telemetry(airborne.vehicle, {"age_s": 30.0}))
+    answer = airborne.call("propose_inspection_grid", waypoints=[waypoint(20, 0), waypoint(20, 20)])
+    assert answer["outcome"].startswith("aborted, RTL commanded (before waypoint 1: telemetry_stale")
+    assert airborne.vehicle.calls[-1] == ("rtl",)
+    assert airborne.records("outcome")[-1]["abort_recheck_telemetry"]["mode"] == "GUIDED"
+
+
+def test_when_the_recheck_is_stale_too_the_state_counts_as_unknown_and_rtl_is_sent(airborne):
+    stale_land = {"age_s": 30.0, "mode": "LAND"}  # old data: it cannot prove a failsafe is in charge
+    after_first_leg(airborne.vehicle, lambda: script_telemetry(airborne.vehicle, {"age_s": 30.0}, stale_land))
+    answer = airborne.call("propose_inspection_grid", waypoints=[waypoint(20, 0), waypoint(20, 20)])
+    assert answer["outcome"].startswith("aborted, RTL commanded (before waypoint 1: telemetry_stale")
+    assert airborne.vehicle.calls[-1] == ("rtl",)
+
+
+def test_a_fresh_trigger_is_not_read_again(airborne):
+    after_first_leg(airborne.vehicle, lambda: airborne.vehicle.inject_mode_change("LAND"))
+    airborne.call("propose_inspection_grid", waypoints=[waypoint(20, 0), waypoint(20, 20)])
+    assert "abort_recheck_telemetry" not in airborne.records("outcome")[-1]
+
+
 def test_adapter_error_during_a_command_aborts_to_rtl(airborne):
     def broken_goto(*args):
         raise TimeoutError("vehicle did not reach the target")
@@ -522,6 +569,8 @@ def test_policy_file_overrides_the_defaults(tmp_path):
     ('{"max_speed_mps": -1}', "speed range"),
     ('{"min_speed_mps": 0}', "speed range"),
     ('{"min_alt_m": 40}', "min_alt_m"),
+    ('{"min_alt_m": 0}', "min_alt_m"),
+    ('{"min_alt_m": -1}', "min_alt_m"),
     ('{"min_battery_pct": 101}', "min_battery_pct"),
     ('{"min_gps_fix": 9}', "min_gps_fix"),
     ('[50]', "one JSON object"),
@@ -628,6 +677,45 @@ def test_a_damaged_audit_file_is_refused_by_verify_and_by_a_new_writer(airborne,
         audit.verify(path)
     with pytest.raises(ValueError, match=message):
         audit.AuditLog(path)  # a writer must not append to a file it cannot trust
+
+
+@pytest.mark.parametrize("seq", ["true", "1.0", '"1"', "null", "[1]"])
+def test_a_seq_that_is_not_a_real_integer_is_refused(airborne, seq):
+    path = airborne.audit_path
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert '"seq": 1,' in lines[1]
+    path.write_bytes(("\n".join([lines[0], lines[1].replace('"seq": 1,', f'"seq": {seq},')]) + "\n").encode("utf-8"))
+    with pytest.raises(ValueError, match="line 2 has no integer seq"):
+        audit.verify(path)
+
+
+def test_a_line_without_seq_is_refused(airborne):
+    path = airborne.audit_path
+    lines = path.read_text(encoding="utf-8").splitlines()
+    path.write_bytes(("\n".join([lines[0], lines[1].replace('"seq": 1, ', "")]) + "\n").encode("utf-8"))
+    with pytest.raises(ValueError, match="line 2 has no integer seq"):
+        audit.verify(path)
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_non_standard_json_numbers_in_the_log_are_refused(airborne, constant):
+    path = airborne.audit_path
+    lines = path.read_text(encoding="utf-8").splitlines()
+    assert '"status": "completed"' in lines[1]
+    path.write_bytes(("\n".join([lines[0], lines[1].replace('"status": "completed"', f'"status": {constant}')]) + "\n").encode("utf-8"))
+    with pytest.raises(ValueError, match="line 2 is not valid JSON"):
+        audit.verify(path)
+
+
+def test_a_record_cannot_overwrite_the_chain_fields(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    log = audit.AuditLog(path)
+    log.append({"event": "note", "seq": 99, "ts": "never", "prev_sha256": "f" * 64})
+    log.append({"event": "note", "seq": -1, "prev_sha256": None})
+    records = audit.read(path)
+    assert [r["seq"] for r in records] == [0, 1]
+    assert records[0]["prev_sha256"] == audit.GENESIS and records[0]["ts"] != "never"
+    assert audit.verify(path) == 2
 
 
 def test_audit_log_is_appended_across_server_restarts(tmp_path):

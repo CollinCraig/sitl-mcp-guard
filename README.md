@@ -18,7 +18,7 @@ guard.py         1. read telemetry   2. ask the gate   3. write the audit record
    |             4. execute only decision.sanitized_cmd   5. write the outcome
    |             one call at a time (a lock covers all five steps)
    v
-safety_gate.py   evaluate(cmd, telemetry, policy) -> GateDecision      (pure, 181 lines)
+safety_gate.py   evaluate(cmd, telemetry, policy) -> GateDecision      (pure, 182 lines)
    v
 adapters/        fake_vehicle.py (offline, deterministic)  |  sitl_mavlink.py (pymavlink, loopback SITL only)
 ```
@@ -71,9 +71,9 @@ Design points:
 
 A gated tool answers `{"verdict": "ALLOW" | "DENY", "rule": ..., "reason": ...}` and, when allowed, an `outcome` (a grid also reports `legs_flown`).
 
-- Numbers must be JSON numbers. `true`, `false` and strings such as `"12"` are refused by the tool schema and audited as `rejected_before_gate`.
-- `trigger_rtl` answers `"outcome": "rtl_mode_confirmed"` as soon as the vehicle reports RTL mode. It does not wait for the landing. Poll `get_telemetry` until `armed` is `false`.
-- Calls run one at a time. A call that arrives while a move is in flight waits for that move to finish, and that includes `trigger_rtl`: an active move cannot be preempted through this server. One goto waits at most 120 s.
+- Top-level numeric arguments (`alt_m`, `north_m`, `east_m`, `speed_mps`) must be JSON numbers. `true`, `false` and strings such as `"12"` are refused by the tool schema: the call returns an MCP error, no tool runs, and the audit log records a DENY with rule `rejected_before_gate`. The objects inside `waypoints` are not typed by the schema. A bad value there reaches the gate and is denied as `non_finite`, with a normal DENY answer.
+- `trigger_rtl` answers `"outcome": "rtl_mode_confirmed"` as soon as the vehicle reports RTL mode. It does not wait for the landing. On SITL, poll `get_telemetry` until `armed` is `false`. The fake backend does not move by itself: polling changes nothing there, and a test finishes the return by calling `FakeVehicle.complete_rtl()` directly in Python.
+- Calls run one at a time. The lock is held for a whole call, and a `propose_inspection_grid` call covers every leg of the grid. A `trigger_rtl` that arrives in the middle of a grid waits until that grid has finished or aborted, not just until the current leg ends. A move in flight cannot be preempted through this server. One goto waits at most 120 s.
 
 ## Audit log
 
@@ -85,7 +85,7 @@ Each line stores the SHA-256 of the previous line, so an edited, removed or reor
 python -m sitl_mcp_guard.audit verify evidence/sitl-smoke-2026-12-04/audit.jsonl
 ```
 
-It prints the record count and the head hash, and exits non-zero on a broken chain, a line that is not a JSON object, or a file that does not end with a newline. The chain makes tampering evident. It does not prevent it. Someone who can rewrite the whole file can rebuild the chain, and complete lines cut off the end leave a shorter chain that still verifies. To catch that, keep the printed head hash somewhere else and compare.
+It prints the record count and the head hash, and exits non-zero on a broken chain, a line that is not a JSON object, a `seq` that is not an integer, a non-standard number such as `NaN`, or a file that does not end with a newline. The chain makes tampering evident. It does not prevent it. Someone who can rewrite the whole file can rebuild the chain. The final record has no successor, so a change to it, or the removal of complete records from the end, leaves a log that still verifies. Catching either needs a head hash that was saved outside the log: keep the printed value somewhere else and compare.
 
 ## Quick start
 
@@ -112,11 +112,11 @@ python -m sitl_mcp_guard.server --backend sitl --connect udpin:127.0.0.1:14550 -
 
 | Check | Result | How to run it |
 |---|---|---|
-| Unit tests for the gate | 377 passed | `python -m pytest tests/test_safety_gate.py` |
-| End-to-end MCP tests on the fake vehicle | 123 passed | `python -m pytest tests/test_mcp_offline.py` |
-| SITL adapter tests on a fake MAVLink link | 42 passed | `python -m pytest tests/test_sitl_mavlink_offline.py` |
-| All tests | 542 passed | `python -m pytest` |
-| Mutation check | 77 of 77 mutants caught | `python scripts/mutation_check.py` |
+| Unit tests for the gate | 383 passed | `python -m pytest tests/test_safety_gate.py` |
+| End-to-end MCP tests on the fake vehicle | 139 passed | `python -m pytest tests/test_mcp_offline.py` |
+| SITL adapter tests on a fake MAVLink link | 63 passed | `python -m pytest tests/test_sitl_mavlink_offline.py` |
+| All tests | 585 passed | `python -m pytest` |
+| Mutation check | 80 of 80 mutants caught | `python scripts/mutation_check.py` |
 | Real ArduPilot SITL smoke test | recorded runs below | `bash scripts/run_sitl_smoke.sh OUT_DIR` |
 
 The mutation check weakens or removes one safety check at a time in a temporary copy of the gate (limit off, limit loosened, type check off, policy check skipped, catch-all turned into an allow, and so on) and requires the gate's unit tests to fail for each one.
@@ -129,9 +129,11 @@ Recorded runs, all on 2026-12-04 against ArduPilot 4.7.2 (fb773567) Copter SITL:
 |---|---|---|
 | [evidence/sitl-smoke-try1-speed-bug/](evidence/sitl-smoke-try1-speed-bug/) | first version | FAIL, 11 of 12 checks: 5.54 m/s measured on a leg commanded at 3 m/s |
 | [evidence/sitl-smoke-2026-12-04/](evidence/sitl-smoke-2026-12-04/) | first version with the speed fix | PASS, 12 of 12 checks: 3.08 m/s measured |
-| [evidence/sitl-smoke-2026-12-04-review-fixes/](evidence/sitl-smoke-2026-12-04-review-fixes/) | this version, after the review fixes | PASS, 14 of 14 checks: 3.1 m/s measured, both grid legs gated and flown, RTL confirmed in flight |
+| [evidence/sitl-smoke-2026-12-04-review-fixes/](evidence/sitl-smoke-2026-12-04-review-fixes/) | the version after the first round of review fixes | PASS, 14 of 14 checks: 3.1 m/s measured, both grid legs gated and flown, RTL confirmed in flight |
 
-The first run found a real adapter bug. Copter's guided mode resets its speed limit when the first position target arrives after a takeoff, so a speed sent before the target was discarded. The adapter now sends the speed after the target. The gate was right in both runs, and only the simulator could show the bug. The first two transcripts were recorded before the review fixes in this version: their RTL outcome reads `completed`, and they have no `leg` records.
+The first run found a real adapter bug. Copter's guided mode resets its speed limit when the first position target arrives after a takeoff, so a speed sent before the target was discarded. The adapter now sends the speed after the target. The gate was right in both runs, and only the simulator could show the bug. The first two transcripts were recorded before the review fixes: their RTL outcome reads `completed`, and they have no `leg` records.
+
+The closing patch after the second review round changed the adapter again (a last gate check before a goto is transmitted, a fence check after arming, disarm and mode monitoring inside the takeoff and goto wait loops, deadline guards). That patch is verified by the offline tests only. It has not been run on SITL, so no transcript above covers it.
 
 ## Limits
 
@@ -141,9 +143,9 @@ The first run found a real adapter bug. Copter's guided mode resets its speed li
 - The fence is a cylinder around home. The local frame uses a flat-earth conversion, which is fine at tens of metres and not at long range.
 - The gate's speed limits apply to the commanded speed. The adapter sets it with `MAV_CMD_DO_CHANGE_SPEED`; the autopilot is what holds it.
 - Telemetry age is measured from when each message was received here, not from a vehicle timestamp. It shows that the link is alive. It cannot show a delay inside the vehicle or the simulator.
-- Execution is serialized and a move in flight cannot be preempted, not even by `trigger_rtl`. The longest wait is one goto (120 s ceiling) or one takeoff.
+- Execution is serialized and a call in progress cannot be preempted, not even by `trigger_rtl`. The longest wait is one whole grid: up to 20 legs of at most 120 s each.
 - A slow leg that cannot finish inside the 120 s ceiling is aborted, although the gate allowed it (40 m at 0.1 m/s, for example).
-- Health is re-checked between legs, not during a leg.
+- Battery, EKF, GPS and telemetry freshness are re-checked between legs, not during a leg. During a move the adapter only watches the heartbeat for a disarm or a mode change.
 - One vehicle, one client, no authentication. The stdio transport trusts whoever started the process.
 
 ## Layout

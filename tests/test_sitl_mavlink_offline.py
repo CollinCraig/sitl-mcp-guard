@@ -19,7 +19,7 @@ from sitl_mcp_guard.safety_gate import evaluate
 mavlink = sitl_mavlink.mavlink
 HOME_LAT, HOME_LON = -353632610, 1491652300
 HEALTHY_EKF = 831
-MODES = {"STABILIZE": 0, "GUIDED": 4, "RTL": 6, "LAND": 9}
+MODES = {"STABILIZE": 0, "GUIDED": 4, "LOITER": 5, "RTL": 6, "LAND": 9}
 ACCEPTED, FAILED = mavlink.MAV_RESULT_ACCEPTED, mavlink.MAV_RESULT_FAILED
 ARM, SET_MODE = mavlink.MAV_CMD_COMPONENT_ARM_DISARM, mavlink.MAV_CMD_DO_SET_MODE
 TAKEOFF, SPEED = mavlink.MAV_CMD_NAV_TAKEOFF, mavlink.MAV_CMD_DO_CHANGE_SPEED
@@ -75,6 +75,7 @@ class FakeLink:
         self.extra_state: list[Message] = []  # extra messages mixed into every telemetry round
         self.before_version: list[Message] = []  # extra messages queued ahead of the AUTOPILOT_VERSION reply
         self.flood = False  # True: there is always one more stale message waiting
+        self.disarm_lag = 0  # this many more heartbeats still say "armed" after a disarm
 
     # -- what the adapter calls --
 
@@ -129,7 +130,9 @@ class FakeLink:
     # -- the simulated vehicle --
 
     def _heartbeat(self, **source):
-        base_mode = mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED | (mavlink.MAV_MODE_FLAG_SAFETY_ARMED if self.armed else 0)
+        reports_armed = self.armed or self.disarm_lag > 0
+        self.disarm_lag = max(0, self.disarm_lag - 1)
+        base_mode = mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED | (mavlink.MAV_MODE_FLAG_SAFETY_ARMED if reports_armed else 0)
         return Message("HEARTBEAT", type=mavlink.MAV_TYPE_QUADROTOR, autopilot=mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA,
                        base_mode=base_mode, custom_mode=self.custom_mode, **source)
 
@@ -302,6 +305,18 @@ def test_a_refused_command_raises_and_a_missing_ack_times_out(vehicle, link):
         vehicle._command(SPEED, 1, 3.0, -1)
 
 
+def test_a_command_is_not_sent_when_the_link_never_goes_quiet(vehicle, link, clock):
+    link.sent.clear()
+    link.flood = True
+    start = clock.now
+    with pytest.raises(TimeoutError, match="nothing transmitted"):
+        vehicle._command(SPEED, 1, 3.0, -1)
+    assert link.sent == []  # the deadline ran out in the drain: sending now would leave an unwatched command
+    assert 3.0 <= clock.now - start < 3.2
+    assert vehicle._firmware() is None
+    assert link.sent == []
+
+
 def test_a_stale_ack_from_an_earlier_command_is_dropped_before_sending(vehicle, link):
     link.inbox.append(Message("COMMAND_ACK", command=SPEED, result=FAILED))  # left over, never read
     vehicle._command(SPEED, 1, 3.0, -1)  # must be judged by its own ACK only
@@ -359,6 +374,63 @@ def test_takeoff_stops_without_climbing_when_health_fails_after_arming(vehicle, 
     assert (link.armed, link.relative_alt_mm) == (False, 0)
 
 
+def north_of_home(metres: float) -> int:
+    return HOME_LAT + round(metres / M_PER_E7_DEG)
+
+
+def test_takeoff_stops_when_the_vehicle_is_outside_the_fence_after_arming(vehicle, link):
+    vehicle.telemetry()
+    link.sent.clear()
+    link.after[ARM] = lambda: setattr(link, "lat", north_of_home(60.0))  # the fence is 50 m
+    with pytest.raises(RuntimeError, match="no climb commanded: geofence: vehicle is outside the fence"):
+        vehicle.takeoff(10.0)
+    assert TAKEOFF not in link.commands()
+    assert link.sent[-1][1:] == (ARM, (0, 0, 0, 0, 0, 0, 0))
+    assert (link.armed, link.relative_alt_mm) == (False, 0)
+
+
+def test_takeoff_is_allowed_just_inside_the_fence_after_arming(vehicle, link):
+    vehicle.telemetry()
+    link.after[ARM] = lambda: setattr(link, "lat", north_of_home(49.9))
+    vehicle.takeoff(10.0)
+    assert TAKEOFF in link.commands()
+
+
+@pytest.mark.parametrize("mode", ["RTL", "LAND", "LOITER"])
+def test_a_mode_change_during_the_climb_fails_the_takeoff_at_once(vehicle, link, clock, mode):
+    """The fake reaches the target height at once, so only the heartbeat check can stop this."""
+    vehicle.telemetry()
+    link.after[TAKEOFF] = lambda: setattr(link, "custom_mode", MODES[mode])
+    start = clock.now
+    with pytest.raises(RuntimeError, match=f"left GUIDED during the move, now in {mode}"):
+        vehicle.takeoff(10.0)
+    assert clock.now - start < 5.0
+
+
+def test_a_disarm_during_the_climb_fails_the_takeoff_at_once(vehicle, link):
+    vehicle.telemetry()
+    link.after[TAKEOFF] = lambda: setattr(link, "armed", False)
+    with pytest.raises(RuntimeError, match="disarmed during the move"):
+        vehicle.takeoff(10.0)
+
+
+def test_disarm_waits_for_a_heartbeat_that_confirms_it(flying, link):
+    link.disarm_lag = 3  # the ACK comes first, the heartbeats catch up a little later
+    link.after[ARM] = lambda: None
+    flying._disarm_quietly()
+    assert (link.armed, link.disarm_lag) == (False, 0)
+    assert flying.telemetry()["armed"] is False
+
+
+def test_disarm_gives_up_quietly_when_it_is_never_confirmed_or_never_acknowledged(flying, link, clock):
+    link.disarm_lag = 10**6
+    start = clock.now
+    flying._disarm_quietly()  # no exception
+    assert 2.0 <= clock.now - start < 6.0
+    link.silent.add(ARM)
+    flying._disarm_quietly()  # no ACK at all: still no exception
+
+
 def test_takeoff_stops_when_the_mode_changed_after_arming(vehicle, link):
     vehicle.telemetry()
     link.after[ARM] = lambda: setattr(link, "custom_mode", MODES["LAND"])
@@ -382,11 +454,39 @@ def test_goto_sends_the_position_target_before_the_speed(flying, link):
     assert flying.max_goto_ground_speed_mps == 3.0
 
 
-def test_goto_is_refused_outside_guided_and_sends_nothing(flying, link):
-    link.custom_mode = MODES["RTL"]
-    with pytest.raises(RuntimeError, match="not in GUIDED"):
+@pytest.mark.parametrize("change,rule", [
+    (lambda link: setattr(link, "custom_mode", MODES["RTL"]), "flight_mode"),
+    (lambda link: setattr(link, "armed", False), "armed_state"),
+    (lambda link: setattr(link, "lat", north_of_home(-30.0)), "step_distance"),  # drifted: the leg is now 45 m
+    (lambda link: setattr(link, "battery", 10), "battery_floor"),
+    (lambda link: setattr(link, "ekf_flags", 0), "ekf_unhealthy"),
+    (lambda link: setattr(link, "send_home", False), "telemetry_missing"),
+])
+def test_goto_checks_the_last_telemetry_before_sending_and_transmits_nothing_when_denied(flying, link, change, rule):
+    change(link)  # the vehicle changed between the approval and the dispatch
+    with pytest.raises(RuntimeError, match=f"goto stopped before sending, nothing transmitted: {rule}"):
         flying.goto_ned(15.0, 0.0, 10.0, 3.0)
     assert link.sent == []
+
+
+@pytest.mark.parametrize("arrives", [False, True])
+@pytest.mark.parametrize("mode", ["RTL", "LAND", "LOITER"])
+def test_a_mode_change_during_a_goto_fails_at_once(flying, link, clock, mode, arrives):
+    link.obeys_targets = arrives
+    link.after[SPEED] = lambda: setattr(link, "custom_mode", MODES[mode])
+    start = clock.now
+    with pytest.raises(RuntimeError, match=f"left GUIDED during the move, now in {mode}"):
+        flying.goto_ned(15.0, 0.0, 10.0, 3.0)
+    assert clock.now - start < 5.0  # not the 27.5 s arrival timeout
+
+
+def test_a_disarm_during_a_goto_fails_at_once(flying, link, clock):
+    link.obeys_targets = False
+    link.after[SPEED] = lambda: setattr(link, "armed", False)
+    start = clock.now
+    with pytest.raises(RuntimeError, match="disarmed during the move"):
+        flying.goto_ned(15.0, 0.0, 10.0, 3.0)
+    assert clock.now - start < 5.0
 
 
 def test_goto_that_never_arrives_times_out(flying, link):

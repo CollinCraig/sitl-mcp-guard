@@ -422,6 +422,7 @@ def test_a_zero_or_negative_policy_maximum_is_refused(name, bad):
 @pytest.mark.parametrize("changes", [
     {"min_speed_mps": 0.0}, {"min_speed_mps": -0.1}, {"min_speed_mps": 5.01}, {"min_speed_mps": 1e-320, "max_speed_mps": 0.0},
     {"min_alt_m": 30.01}, {"min_alt_m": -5.0, "max_alt_m": -10.0},
+    {"min_alt_m": 0.0}, {"min_alt_m": 0}, {"min_alt_m": -0.01}, {"min_alt_m": -5.0},
     {"min_battery_pct": -0.01}, {"min_battery_pct": 100.01},
     {"min_gps_fix": -1}, {"min_gps_fix": 9},
 ])
@@ -435,13 +436,23 @@ def test_something_that_is_not_a_policy_is_refused(policy):
 
 
 @pytest.mark.parametrize("changes", [
-    {"min_speed_mps": 5.0}, {"min_alt_m": 30.0}, {"min_alt_m": 10.0, "max_alt_m": 10.0}, {"min_battery_pct": 0.0},
+    {"min_speed_mps": 5.0}, {"min_alt_m": 30.0}, {"min_alt_m": 10.0, "max_alt_m": 10.0}, {"min_alt_m": 0.001},
+    {"min_battery_pct": 0.0},
     {"min_battery_pct": 100.0}, {"min_gps_fix": 0}, {"min_gps_fix": 8}, {"max_waypoints": 1}, {"max_radius_m": 0.001},
 ])
 def test_a_policy_on_its_own_limits_is_accepted(changes):
     policy = replace(POLICY, **changes)
     assert policy_problem(policy) is None
     assert evaluate(goto(), telemetry(), policy).rule != "invalid_policy"
+
+
+def test_a_custom_policy_cannot_allow_a_takeoff_to_zero_or_below():
+    for floor in (0.0, -2.0):
+        policy = replace(POLICY, min_alt_m=floor)
+        assert_denied(evaluate({"type": "takeoff", "alt_m": floor}, on_ground(), policy), "invalid_policy")
+    lowest = replace(POLICY, min_alt_m=0.001)
+    assert_allowed(evaluate({"type": "takeoff", "alt_m": 0.001}, on_ground(), lowest))
+    assert_denied(evaluate({"type": "takeoff", "alt_m": 0.0}, on_ground(), lowest), "altitude_bounds")
 
 
 def test_the_default_policy_is_valid_and_rtl_ignores_a_bad_policy():

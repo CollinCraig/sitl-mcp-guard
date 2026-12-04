@@ -121,8 +121,15 @@ class Guard:
         RTL is commanded only when the vehicle is armed and still in GUIDED, or when its state
         is unknown. A vehicle that is disarmed, or that a failsafe or a pilot already moved to
         another mode (LAND, RTL, BRAKE, LOITER, ...), is left alone: the abort must not override it.
+
+        That decision needs current telemetry. When the trigger is missing or stale, one new read
+        is tried. If that is not fresh either, the state counts as unknown.
         """
-        state = trigger if isinstance(trigger, dict) else {}
+        state = trigger if self._is_fresh(trigger) else None
+        if state is None:
+            recheck = self._read_telemetry()
+            extra["abort_recheck_telemetry"] = recheck
+            state = recheck if self._is_fresh(recheck) else {}
         mode = state.get("mode")
         if state.get("armed") is False:
             status = f"aborted, no RTL sent: vehicle is disarmed ({why})"
@@ -136,8 +143,14 @@ class Guard:
                 status = f"aborted, RTL command FAILED ({why}; RTL error: {type(exc).__name__}: {exc})"
         return self._outcome(tool, status, abort_trigger_telemetry=trigger, **extra)
 
+    def _is_fresh(self, telemetry) -> bool:
+        age = telemetry.get("age_s") if isinstance(telemetry, dict) else None
+        is_number = isinstance(age, (int, float)) and not isinstance(age, bool)
+        return is_number and 0 <= age <= self.policy.max_telemetry_age_s
+
     def _outcome(self, tool: str, status: str, **extra) -> dict:
         record = {"event": "outcome", "tool": tool, "status": status, **extra, "telemetry": self._read_telemetry()}
         self.audit.append(record)
-        extra.pop("abort_trigger_telemetry", None)  # audit only: the caller gets the status text
+        for audit_only in ("abort_trigger_telemetry", "abort_recheck_telemetry"):
+            extra.pop(audit_only, None)  # the caller gets the status text
         return {"outcome": status, **extra}

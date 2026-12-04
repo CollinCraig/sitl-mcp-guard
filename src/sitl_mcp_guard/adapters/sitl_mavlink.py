@@ -93,19 +93,30 @@ class SitlMavlinkVehicle:
     def takeoff(self, alt_m: float) -> None:
         self._set_mode("GUIDED")
         self._arm()
-        # Mode switch and arming took time. Check the vehicle again before it leaves the ground.
-        ready = evaluate({"type": "continue_mission"}, self.telemetry(), self.policy)
-        if not ready.allowed:
+        # Mode switch and arming took time. Check the vehicle again before it leaves the ground:
+        # health, armed state and mode through the gate, then the takeoff fence on the same snapshot.
+        state = self.telemetry()
+        ready = evaluate({"type": "continue_mission"}, state, self.policy)
+        problem = None if ready.allowed else f"{ready.rule}: {ready.reason}"
+        if problem is None and not math.hypot(state["north_m"], state["east_m"]) <= self.policy.max_radius_m:
+            problem = "geofence: vehicle is outside the fence"
+        if problem is not None:
             self._disarm_quietly()
-            raise RuntimeError(f"takeoff stopped after arming, no climb commanded: {ready.rule}: {ready.reason}")
+            raise RuntimeError(f"takeoff stopped after arming, no climb commanded: {problem}")
         self._command(mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, alt_m)
-        self._wait_for(f"climb to {alt_m} m", lambda: self._position()[2] >= alt_m - self.ARRIVE_M, 30 + 4 * alt_m)
+        climbed = lambda: self._guided_position()[2] >= alt_m - self.ARRIVE_M  # noqa: E731
+        self._wait_for(f"climb to {alt_m} m", climbed, 30 + 4 * alt_m)
 
     def goto_ned(self, north_m: float, east_m: float, alt_m: float, speed_mps: float) -> None:
-        if self._heartbeat().custom_mode != self.master.mode_mapping()["GUIDED"]:
-            raise RuntimeError("vehicle is not in GUIDED mode")
+        # Last look before transmitting: the same gate, on telemetry read right now. It covers the
+        # measured step length, the fence, armed state, GUIDED mode, health and freshness.
+        state = self.telemetry()
+        cmd = {"type": "goto_ned", "north_m": north_m, "east_m": east_m, "alt_m": alt_m, "speed_mps": speed_mps}
+        check = evaluate(cmd, state, self.policy)
+        if not check.allowed:
+            raise RuntimeError(f"goto stopped before sending, nothing transmitted: {check.rule}: {check.reason}")
         target = (north_m, east_m, alt_m)
-        distance = math.dist(self._position(), target)
+        distance = math.dist((state["north_m"], state["east_m"], state["alt_m"]), target)
         lat, lon = self._lat_lon(north_m, east_m)
         self.master.mav.set_position_target_global_int_send(
             0, self.master.target_system, self.master.target_component,
@@ -117,7 +128,7 @@ class SitlMavlinkVehicle:
         # WPNAV default and discards a speed set earlier (found by the SITL smoke test).
         self._command(mavlink.MAV_CMD_DO_CHANGE_SPEED, 1, speed_mps, -1)  # 1 = ground speed, -1 = keep throttle
         timeout_s = min(max(distance / speed_mps * 2.5 + 15.0, 15.0), self.max_move_timeout_s)
-        arrived = lambda: math.dist(self._position(track_speed=True), target) <= self.ARRIVE_M  # noqa: E731
+        arrived = lambda: math.dist(self._guided_position(track_speed=True), target) <= self.ARRIVE_M  # noqa: E731
         self._wait_for(f"arrival at {target}", arrived, timeout_s)
 
     def rtl(self) -> str:
@@ -139,7 +150,7 @@ class SitlMavlinkVehicle:
         while time.monotonic() < deadline and self.master.recv_match(blocking=False) is not None:
             pass
 
-    def _fresh(self, names, timeout_s: float = 3.0) -> dict:
+    def _fresh(self, names, timeout_s: float = 3.0, track_speed: bool = False) -> dict:
         """Drop everything already queued, then wait for one new message of each named type."""
         deadline = time.monotonic() + timeout_s  # the drain counts against the same deadline
         self._drain(deadline)
@@ -148,12 +159,17 @@ class SitlMavlinkVehicle:
             message = self.master.recv_match(type=list(names), blocking=True, timeout=0.2)
             if message is not None and self._from_vehicle(message):
                 got[message.get_type()] = (time.monotonic(), message)
+                if track_speed and message.get_type() == "GLOBAL_POSITION_INT":
+                    ground_speed = math.hypot(message.vx, message.vy) / 100.0
+                    self.max_goto_ground_speed_mps = max(self.max_goto_ground_speed_mps, ground_speed)
         return got
 
     def _firmware(self) -> str | None:
         """Version and git hash the vehicle reports about itself, for the audit log. None if it does not say."""
         deadline = time.monotonic() + 3.0
         self._drain(deadline)
+        if time.monotonic() >= deadline:
+            return None  # the link never went quiet: do not send a request nobody will wait for
         # Sent without waiting for the ACK: the reply may arrive before or after it.
         self.master.mav.command_long_send(
             self.master.target_system, self.master.target_component, mavlink.MAV_CMD_REQUEST_MESSAGE, 0,
@@ -173,14 +189,20 @@ class SitlMavlinkVehicle:
             raise TimeoutError("no heartbeat from the vehicle")
         return got["HEARTBEAT"][1]
 
-    def _position(self, track_speed: bool = False) -> tuple[float, float, float]:
-        got = self._fresh(("GLOBAL_POSITION_INT",))
-        if "GLOBAL_POSITION_INT" not in got or self._home is None:
-            raise TimeoutError("no position from the vehicle")
-        position = got["GLOBAL_POSITION_INT"][1]
-        if track_speed:
-            ground_speed = math.hypot(position.vx, position.vy) / 100.0
-            self.max_goto_ground_speed_mps = max(self.max_goto_ground_speed_mps, ground_speed)
+    def _guided_position(self, track_speed: bool = False) -> tuple[float, float, float]:
+        """Position for a wait loop, read together with a heartbeat.
+
+        Raises RuntimeError as soon as the vehicle is disarmed or no longer in GUIDED. A failsafe
+        or a pilot took over, so the move is over: it must not be waited out or reported as done.
+        """
+        got = self._fresh(("HEARTBEAT", "GLOBAL_POSITION_INT"), track_speed=track_speed)
+        if len(got) < 2 or self._home is None:
+            raise TimeoutError("no heartbeat or position from the vehicle")
+        heartbeat, position = got["HEARTBEAT"][1], got["GLOBAL_POSITION_INT"][1]
+        if not heartbeat.base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED:
+            raise RuntimeError("vehicle disarmed during the move")
+        if heartbeat.custom_mode != self.master.mode_mapping()["GUIDED"]:
+            raise RuntimeError(f"vehicle left GUIDED during the move, now in {mavutil.mode_string_v10(heartbeat)}")
         return (*self._north_east(position.lat, position.lon), position.relative_alt / 1000.0)
 
     def _north_east(self, lat: int, lon: int) -> tuple[float, float]:
@@ -197,6 +219,8 @@ class SitlMavlinkVehicle:
         """Send one COMMAND_LONG and require this vehicle to answer MAV_RESULT_ACCEPTED."""
         deadline = time.monotonic() + timeout_s
         self._drain(deadline)  # an ACK left over from an earlier command must not answer this one
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"link too busy to send command {command}: nothing transmitted")
         padded = [*params, *([0] * (7 - len(params)))]
         self.master.mav.command_long_send(
             self.master.target_system, self.master.target_component, command, 0, *padded
@@ -232,6 +256,9 @@ class SitlMavlinkVehicle:
         """Best effort: the vehicle is on the ground and must not stay armed after a stopped takeoff."""
         try:
             self._command(mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0)
+            # Wait briefly for a heartbeat that shows it, so the caller does not read a stale "armed".
+            disarmed = lambda: not self._heartbeat().base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED  # noqa: E731
+            self._wait_for("disarmed state", disarmed, 2.0)
         except (RuntimeError, TimeoutError):
             pass
 

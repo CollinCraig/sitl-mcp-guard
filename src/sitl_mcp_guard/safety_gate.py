@@ -133,7 +133,8 @@ def _check_policy(policy) -> None:
     maxima = (policy.max_radius_m, policy.max_alt_m, policy.max_step_m, policy.max_telemetry_age_s, policy.max_waypoints)
     _require(min(maxima) > 0, "invalid_policy", "policy maxima must be greater than zero")
     _require(0 < policy.min_speed_mps <= policy.max_speed_mps, "invalid_policy", "policy speed range is not valid")
-    _require(policy.min_alt_m <= policy.max_alt_m, "invalid_policy", "policy min_alt_m is above max_alt_m")
+    in_order = 0 < policy.min_alt_m <= policy.max_alt_m
+    _require(in_order, "invalid_policy", "policy min_alt_m must be above zero and not above max_alt_m")
     _require(0 <= policy.min_battery_pct <= 100, "invalid_policy", "policy min_battery_pct is not in [0, 100]")
     _require(0 <= policy.min_gps_fix <= _MAX_GPS_FIX, "invalid_policy", "policy min_gps_fix is not in [0, 8]")
 
