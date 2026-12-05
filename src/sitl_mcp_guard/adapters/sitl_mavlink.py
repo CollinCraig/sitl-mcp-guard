@@ -17,7 +17,7 @@ os.environ.setdefault("MAVLINK20", "1")  # must be set before pymavlink is impor
 
 from pymavlink import mavutil  # noqa: E402
 
-from sitl_mcp_guard.adapters import FlightModeChanged, require_loopback_url  # noqa: E402
+from sitl_mcp_guard.adapters import FlightModeChanged, VehicleDisarmed, require_loopback_url  # noqa: E402
 from sitl_mcp_guard.safety_gate import SafetyPolicy, evaluate  # noqa: E402
 
 mavlink = mavutil.mavlink
@@ -81,7 +81,8 @@ class SitlMavlinkVehicle:
             "boot_ms": position.time_boot_ms if position else None,
             "voltage_v": status.voltage_battery / 1000.0 if status and status.voltage_battery != 65535 else None,
             "battery_pct": float(status.battery_remaining) if status and status.battery_remaining >= 0 else None,
-            "ekf_ok": bool(ekf and ekf.flags & EKF_REQUIRED == EKF_REQUIRED and not ekf.flags & EKF_BAD),
+            # None when no EKF report arrived: unknown, not unhealthy. The gate denies both.
+            "ekf_ok": bool(ekf.flags & EKF_REQUIRED == EKF_REQUIRED and not ekf.flags & EKF_BAD) if ekf else None,
             "gps_fix": gps.fix_type if gps else None,
             "armed": bool(heartbeat.base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED) if heartbeat else None,
             "mode": mavutil.mode_string_v10(heartbeat) if heartbeat else None,
@@ -106,7 +107,7 @@ class SitlMavlinkVehicle:
             self._disarm_quietly()
             raise RuntimeError(f"takeoff stopped after arming, no climb commanded: {problem}")
         self._command(mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, alt_m)
-        climbed = lambda: self._guided_position()[2] >= alt_m - self.ARRIVE_M  # noqa: E731
+        climbed = lambda: self._guided_position("takeoff")[2] >= alt_m - self.ARRIVE_M  # noqa: E731
         self._wait_for(f"climb to {alt_m} m", climbed, 30 + 4 * alt_m)
 
     def goto_ned(self, north_m: float, east_m: float, alt_m: float, speed_mps: float) -> None:
@@ -116,6 +117,12 @@ class SitlMavlinkVehicle:
         cmd = {"type": "goto_ned", "north_m": north_m, "east_m": east_m, "alt_m": alt_m, "speed_mps": speed_mps}
         check = evaluate(cmd, state, self.policy)
         if not check.allowed:
+            # A takeover or a disarm seen here is reported with the snapshot that showed it. The guard
+            # then leaves the vehicle alone even when its own follow-up read fails.
+            if check.rule == "flight_mode" and state.get("armed") is True:
+                raise FlightModeChanged(f"vehicle left GUIDED before goto_ned ({check.reason})", state)
+            if check.rule == "armed_state" and state.get("armed") is False:
+                raise VehicleDisarmed(f"vehicle disarmed before goto_ned ({check.reason})", state)
             raise RuntimeError(f"goto stopped before sending, nothing transmitted: {check.rule}: {check.reason}")
         target = (north_m, east_m, alt_m)
         distance = math.dist((state["north_m"], state["east_m"], state["alt_m"]), target)
@@ -130,7 +137,7 @@ class SitlMavlinkVehicle:
         # WPNAV default and discards a speed set earlier (found by the SITL smoke test).
         self._command(mavlink.MAV_CMD_DO_CHANGE_SPEED, 1, speed_mps, -1)  # 1 = ground speed, -1 = keep throttle
         timeout_s = min(max(distance / speed_mps * 2.5 + 15.0, 15.0), self.max_move_timeout_s)
-        arrived = lambda: math.dist(self._guided_position(track_speed=True), target) <= self.ARRIVE_M  # noqa: E731
+        arrived = lambda: math.dist(self._guided_position("goto_ned", track_speed=True), target) <= self.ARRIVE_M  # noqa: E731
         self._wait_for(f"arrival at {target}", arrived, timeout_s)
 
     def rtl(self) -> str:
@@ -191,25 +198,33 @@ class SitlMavlinkVehicle:
             raise TimeoutError("no heartbeat from the vehicle")
         return got["HEARTBEAT"][1]
 
-    def _guided_position(self, track_speed: bool = False) -> tuple[float, float, float]:
+    def _guided_position(self, during: str, track_speed: bool = False) -> tuple[float, float, float]:
         """Position for a wait loop, read together with a heartbeat.
 
-        Raises RuntimeError as soon as the vehicle is disarmed or no longer in GUIDED. A failsafe
-        or a pilot took over, so the move is over: it must not be waited out or reported as done.
+        Raises VehicleDisarmed or FlightModeChanged (both RuntimeError) as soon as a heartbeat
+        shows the vehicle disarmed or no longer in GUIDED. A failsafe or a pilot took over, so
+        the move is over: it must not be waited out or reported as done. The heartbeat is judged
+        first, so a takeover is still reported when no position arrived in the same window.
         """
         got = self._fresh(("HEARTBEAT", "GLOBAL_POSITION_INT"), track_speed=track_speed)
-        if len(got) < 2 or self._home is None:
+        heartbeat = got["HEARTBEAT"][1] if "HEARTBEAT" in got else None
+        position = got["GLOBAL_POSITION_INT"][1] if "GLOBAL_POSITION_INT" in got else None
+        if heartbeat is not None:
+            armed = bool(heartbeat.base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+            if not armed or heartbeat.custom_mode != self.master.mode_mapping()["GUIDED"]:
+                mode = mavutil.mode_string_v10(heartbeat)
+                known = position is not None and self._home is not None
+                north, east = self._north_east(position.lat, position.lon) if known else (None, None)
+                observed = {
+                    "mode": mode, "armed": armed, "north_m": north, "east_m": east,
+                    "alt_m": position.relative_alt / 1000.0 if position is not None else None,
+                    "boot_ms": position.time_boot_ms if position is not None else None,
+                }
+                if not armed:
+                    raise VehicleDisarmed(f"vehicle disarmed during {during}", observed)
+                raise FlightModeChanged(f"vehicle left GUIDED during {during} (now {mode})", observed)
+        if heartbeat is None or position is None or self._home is None:
             raise TimeoutError("no heartbeat or position from the vehicle")
-        heartbeat, position = got["HEARTBEAT"][1], got["GLOBAL_POSITION_INT"][1]
-        if not heartbeat.base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED:
-            raise RuntimeError("vehicle disarmed during the move")
-        if heartbeat.custom_mode != self.master.mode_mapping()["GUIDED"]:
-            mode = mavutil.mode_string_v10(heartbeat)
-            north, east = self._north_east(position.lat, position.lon)
-            raise FlightModeChanged(mode, {
-                "mode": mode, "armed": True, "north_m": north, "east_m": east,
-                "alt_m": position.relative_alt / 1000.0, "boot_ms": position.time_boot_ms,
-            })
         return (*self._north_east(position.lat, position.lon), position.relative_alt / 1000.0)
 
     def _north_east(self, lat: int, lon: int) -> tuple[float, float]:

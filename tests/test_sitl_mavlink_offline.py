@@ -12,9 +12,11 @@ from collections import deque
 
 import pytest
 
-from sitl_mcp_guard.adapters import sitl_mavlink
+from sitl_mcp_guard import audit
+from sitl_mcp_guard.adapters import FlightModeChanged, VehicleDisarmed, sitl_mavlink
 from sitl_mcp_guard.adapters.sitl_mavlink import EKF_REQUIRED, M_PER_E7_DEG, SitlMavlinkVehicle
-from sitl_mcp_guard.safety_gate import evaluate
+from sitl_mcp_guard.guard import Guard
+from sitl_mcp_guard.safety_gate import SafetyPolicy, evaluate
 
 mavlink = sitl_mavlink.mavlink
 HOME_LAT, HOME_LON = -353632610, 1491652300
@@ -65,8 +67,9 @@ class FakeLink:
         self.sent: list[tuple] = []
         self.armed, self.custom_mode = False, MODES["STABILIZE"]
         self.lat, self.lon, self.relative_alt_mm = HOME_LAT, HOME_LON, 0
-        self.battery, self.ekf_flags, self.fix_type = 100, HEALTHY_EKF, 6
+        self.battery, self.ekf_flags, self.fix_type, self.voltage_mv = 100, HEALTHY_EKF, 6, 12400
         self.send_home = True
+        self.omit: set[str] = set()  # message types the vehicle stops sending
         self.obeys_targets = True
         self.results: dict[int, list[int]] = {}  # command id -> results for the next ACKs (default: accepted)
         self.silent: set[int] = set()  # command ids that never get an ACK
@@ -140,13 +143,13 @@ class FakeLink:
         messages = [
             self._heartbeat(),
             Message("GLOBAL_POSITION_INT", time_boot_ms=12345, lat=self.lat, lon=self.lon, relative_alt=self.relative_alt_mm, vx=300, vy=0),
-            Message("SYS_STATUS", battery_remaining=self.battery, voltage_battery=12400),
+            Message("SYS_STATUS", battery_remaining=self.battery, voltage_battery=self.voltage_mv),
             Message("EKF_STATUS_REPORT", flags=self.ekf_flags),
             Message("GPS_RAW_INT", fix_type=self.fix_type),
         ]
         if self.send_home:
             messages.append(Message("HOME_POSITION", latitude=HOME_LAT, longitude=HOME_LON))
-        return messages + self.extra_state
+        return [message for message in messages if message.get_type() not in self.omit] + self.extra_state
 
     def commands(self) -> list[int]:
         return [entry[1] for entry in self.sent if entry[0] == "command"]
@@ -263,6 +266,23 @@ def test_unknown_battery_is_reported_as_none_and_denied_by_the_gate(vehicle, lin
     state = vehicle.telemetry()
     assert state["battery_pct"] is None
     assert evaluate({"type": "takeoff", "alt_m": 10.0}, state).rule == "telemetry_missing"
+
+
+def test_unknown_voltage_is_reported_as_none(vehicle, link):
+    link.voltage_mv = 65535  # MAVLink UINT16_MAX: the autopilot does not measure the voltage
+    state = vehicle.telemetry()
+    assert state["voltage_v"] is None and state["battery_pct"] == 100.0
+    link.voltage_mv = 11500
+    assert vehicle.telemetry()["voltage_v"] == 11.5
+
+
+def test_a_missing_ekf_report_is_unknown_not_unhealthy_and_the_gate_denies_it(vehicle, link):
+    link.omit.add("EKF_STATUS_REPORT")
+    state = vehicle.telemetry()
+    assert state["ekf_ok"] is None and state["age_s"] is None
+    takeoff = {"type": "takeoff", "alt_m": 10.0}
+    assert evaluate(takeoff, state).rule == "telemetry_missing"  # the incomplete read is refused first
+    assert evaluate(takeoff, {**state, "age_s": 0.0}).rule == "ekf_unhealthy"  # and None is never a healthy EKF
 
 
 def test_a_missing_message_leaves_position_and_age_unknown(vehicle, link):
@@ -402,16 +422,18 @@ def test_a_mode_change_during_the_climb_fails_the_takeoff_at_once(vehicle, link,
     vehicle.telemetry()
     link.after[TAKEOFF] = lambda: setattr(link, "custom_mode", MODES[mode])
     start = clock.now
-    with pytest.raises(RuntimeError, match=f"left GUIDED during the move, now in {mode}"):
+    with pytest.raises(FlightModeChanged, match=rf"left GUIDED during takeoff \(now {mode}\)") as caught:
         vehicle.takeoff(10.0)
     assert clock.now - start < 5.0
+    assert (caught.value.telemetry["mode"], caught.value.telemetry["armed"]) == (mode, True)
 
 
 def test_a_disarm_during_the_climb_fails_the_takeoff_at_once(vehicle, link):
     vehicle.telemetry()
     link.after[TAKEOFF] = lambda: setattr(link, "armed", False)
-    with pytest.raises(RuntimeError, match="disarmed during the move"):
+    with pytest.raises(VehicleDisarmed, match="vehicle disarmed during takeoff") as caught:
         vehicle.takeoff(10.0)
+    assert caught.value.telemetry["armed"] is False
 
 
 def test_disarm_waits_for_a_heartbeat_that_confirms_it(flying, link):
@@ -455,8 +477,6 @@ def test_goto_sends_the_position_target_before_the_speed(flying, link):
 
 
 @pytest.mark.parametrize("change,rule", [
-    (lambda link: setattr(link, "custom_mode", MODES["RTL"]), "flight_mode"),
-    (lambda link: setattr(link, "armed", False), "armed_state"),
     (lambda link: setattr(link, "lat", north_of_home(-30.0)), "step_distance"),  # drifted: the leg is now 45 m
     (lambda link: setattr(link, "battery", 10), "battery_floor"),
     (lambda link: setattr(link, "ekf_flags", 0), "ekf_unhealthy"),
@@ -469,24 +489,144 @@ def test_goto_checks_the_last_telemetry_before_sending_and_transmits_nothing_whe
     assert link.sent == []
 
 
+@pytest.mark.parametrize("mode", ["RTL", "LAND", "LOITER"])
+def test_a_mode_change_seen_before_sending_is_a_takeover_with_the_full_snapshot(flying, link, mode):
+    link.custom_mode = MODES[mode]  # a failsafe or a pilot switched between the approval and the dispatch
+    with pytest.raises(FlightModeChanged, match=f"left GUIDED before goto_ned .*vehicle is in '{mode}'") as caught:
+        flying.goto_ned(15.0, 0.0, 10.0, 3.0)
+    assert link.sent == []
+    assert isinstance(caught.value, RuntimeError) and caught.value.rule == "flight_mode"
+    seen = caught.value.telemetry
+    assert (seen["mode"], seen["armed"], seen["alt_m"], seen["boot_ms"]) == (mode, True, 10.0, 12345)
+    assert 0 <= seen["age_s"] < 0.1  # the whole pre-send snapshot, fresh
+
+
+def test_a_disarm_seen_before_sending_is_reported_with_the_snapshot(flying, link):
+    link.armed = False
+    with pytest.raises(VehicleDisarmed, match="vehicle disarmed before goto_ned") as caught:
+        flying.goto_ned(15.0, 0.0, 10.0, 3.0)
+    assert link.sent == []
+    assert isinstance(caught.value, RuntimeError) and caught.value.rule == "armed_state"
+    assert caught.value.telemetry["armed"] is False and 0 <= caught.value.telemetry["age_s"] < 0.1
+
+
 @pytest.mark.parametrize("arrives", [False, True])
 @pytest.mark.parametrize("mode", ["RTL", "LAND", "LOITER"])
 def test_a_mode_change_during_a_goto_fails_at_once(flying, link, clock, mode, arrives):
     link.obeys_targets = arrives
     link.after[SPEED] = lambda: setattr(link, "custom_mode", MODES[mode])
     start = clock.now
-    with pytest.raises(RuntimeError, match=f"left GUIDED during the move, now in {mode}"):
+    with pytest.raises(FlightModeChanged, match=rf"left GUIDED during goto_ned \(now {mode}\)") as caught:
         flying.goto_ned(15.0, 0.0, 10.0, 3.0)
     assert clock.now - start < 5.0  # not the 27.5 s arrival timeout
+    assert isinstance(caught.value, RuntimeError) and caught.value.rule == "flight_mode"
+    assert caught.value.telemetry == {
+        "mode": mode, "armed": True, "north_m": pytest.approx(15.0 if arrives else 0.0, abs=0.01), "east_m": 0.0,
+        "alt_m": 10.0, "boot_ms": 12345,
+    }
 
 
 def test_a_disarm_during_a_goto_fails_at_once(flying, link, clock):
     link.obeys_targets = False
     link.after[SPEED] = lambda: setattr(link, "armed", False)
     start = clock.now
-    with pytest.raises(RuntimeError, match="disarmed during the move"):
+    with pytest.raises(VehicleDisarmed, match="vehicle disarmed during goto_ned") as caught:
         flying.goto_ned(15.0, 0.0, 10.0, 3.0)
     assert clock.now - start < 5.0
+    assert isinstance(caught.value, RuntimeError) and caught.value.rule == "armed_state"
+    assert caught.value.telemetry == {
+        "mode": "GUIDED", "armed": False, "north_m": 0.0, "east_m": 0.0, "alt_m": 10.0, "boot_ms": 12345,
+    }
+
+
+def test_a_takeover_is_reported_from_the_heartbeat_when_no_position_arrives(flying, link):
+    def pilot_switch_and_position_stall():
+        link.custom_mode = MODES["LOITER"]
+        link.omit.add("GLOBAL_POSITION_INT")
+
+    link.after[SPEED] = pilot_switch_and_position_stall
+    with pytest.raises(FlightModeChanged, match=r"left GUIDED during goto_ned \(now LOITER\)") as caught:
+        flying.goto_ned(15.0, 0.0, 10.0, 3.0)
+    assert caught.value.telemetry == {
+        "mode": "LOITER", "armed": True, "north_m": None, "east_m": None, "alt_m": None, "boot_ms": None,
+    }
+
+
+def test_a_position_stall_in_guided_is_still_a_timeout(flying, link):
+    link.after[SPEED] = lambda: link.omit.add("GLOBAL_POSITION_INT")
+    with pytest.raises(TimeoutError, match="no heartbeat or position"):
+        flying.goto_ned(15.0, 0.0, 10.0, 3.0)
+
+
+# ---- the guard on top of the adapter: an observed takeover or disarm never becomes an RTL ----
+
+
+def guarded(vehicle, tmp_path):
+    path = tmp_path / "audit.jsonl"
+    return Guard(vehicle, SafetyPolicy(), audit.AuditLog(path)), lambda: audit.verified_read(path)[0]
+
+
+GOTO = {"type": "goto_ned", "north_m": 15.0, "east_m": 0.0, "alt_m": 10.0, "speed_mps": 3.0}
+
+
+def test_guard_sends_no_rtl_over_a_takeover_seen_while_position_is_missing(flying, link, tmp_path):
+    guard, records = guarded(flying, tmp_path)
+
+    def pilot_switch_and_position_stall():
+        link.custom_mode = MODES["LOITER"]
+        link.omit.add("GLOBAL_POSITION_INT")  # the follow-up read is incomplete as well: age_s is None
+
+    link.after[SPEED] = pilot_switch_and_position_stall
+    answer = guard.propose("propose_goto_ned", GOTO)
+    assert answer["outcome"] == "aborted, no RTL sent: vehicle left GUIDED during goto_ned (now LOITER)"
+    assert answer["abort_rule"] == "flight_mode"
+    assert link.commands() == [SPEED] and link.custom_mode == MODES["LOITER"]  # no DO_SET_MODE: the pilot keeps LOITER
+    outcome = records()[-1]
+    assert outcome["abort_trigger_telemetry"] == {
+        "mode": "LOITER", "armed": True, "north_m": None, "east_m": None, "alt_m": None, "boot_ms": None,
+    }
+    assert outcome["telemetry"]["age_s"] is None and "abort_recheck_telemetry" not in outcome
+
+
+def test_guard_sends_no_rtl_over_a_takeover_seen_before_sending_when_the_next_read_fails(flying, link, tmp_path):
+    guard, records = guarded(flying, tmp_path)
+    read, reads = flying.telemetry, []
+
+    def telemetry():
+        reads.append(None)
+        if len(reads) == 2:  # the adapter's last look before transmitting: the pilot has switched
+            link.custom_mode = MODES["LOITER"]
+        if len(reads) >= 3:  # every read after the takeover fails
+            raise TimeoutError("link lost")
+        return read()
+
+    flying.telemetry = telemetry
+    answer = guard.propose("propose_goto_ned", GOTO)
+    assert answer["verdict"] == "ALLOW" and answer["abort_rule"] == "flight_mode"
+    assert answer["outcome"].startswith("aborted, no RTL sent: vehicle left GUIDED before goto_ned (")
+    assert link.sent == [] and link.custom_mode == MODES["LOITER"]  # no target, no speed, no RTL
+    outcome = records()[-1]
+    trigger = outcome["abort_trigger_telemetry"]
+    assert (trigger["mode"], trigger["armed"], trigger["north_m"]) == ("LOITER", True, 0.0)
+    assert outcome["telemetry"] is None and "abort_recheck_telemetry" not in outcome
+
+
+def test_guard_sends_no_rtl_to_a_vehicle_that_disarmed_mid_move_when_the_next_read_fails(flying, link, tmp_path):
+    guard, records = guarded(flying, tmp_path)
+    link.obeys_targets = False
+
+    def disarm_and_lose_the_link():
+        link.armed = False
+        flying.telemetry = lambda: (_ for _ in ()).throw(TimeoutError("link lost"))
+
+    link.after[SPEED] = disarm_and_lose_the_link
+    answer = guard.propose("propose_goto_ned", GOTO)
+    assert answer["outcome"] == "aborted, no RTL sent: vehicle disarmed during goto_ned"
+    assert answer["abort_rule"] == "armed_state"
+    assert link.commands() == [SPEED] and link.custom_mode == MODES["GUIDED"]  # no DO_SET_MODE was sent
+    outcome = records()[-1]
+    assert outcome["abort_trigger_telemetry"]["armed"] is False
+    assert outcome["telemetry"] is None and "abort_recheck_telemetry" not in outcome
 
 
 def test_goto_that_never_arrives_times_out(flying, link):

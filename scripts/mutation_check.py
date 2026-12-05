@@ -171,11 +171,10 @@ def main() -> int:
         shutil.copytree(REPO / "tests", work / "tests", ignore=ignore)
         shutil.copy(REPO / "pyproject.toml", work / "pyproject.toml")
         if args.all_tests:
-            # Flight replay tests load the runner and its recorded inputs from the checkout.
+            # Flight replay tests load the runner and the recorded flights from the checkout.
             (work / "scripts").mkdir()
             shutil.copy(REPO / "scripts/run_sitl_fault_scenarios.py", work / "scripts")
-            evidence = Path("evidence/sitl-fault-scenarios-2026-12-04")
-            shutil.copytree(REPO / evidence, work / evidence)
+            shutil.copytree(REPO / "evidence", work / "evidence")
 
         baseline = run_tests(work, args.all_tests)
         if baseline.returncode != 0:

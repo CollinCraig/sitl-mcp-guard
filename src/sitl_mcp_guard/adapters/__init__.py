@@ -8,16 +8,39 @@ from typing import Protocol
 _LOOPBACK_URL = re.compile(r"(tcp|tcpin|udp|udpin|udpout):(127\.0\.0\.1|localhost):([0-9]{1,5})")
 
 
-class FlightModeChanged(RuntimeError):
-    """The move loop received an armed heartbeat outside GUIDED."""
+class FlightStateChanged(RuntimeError):
+    """The adapter itself observed that the vehicle is no longer armed in GUIDED.
 
-    def __init__(self, mode: str, telemetry: dict):
-        super().__init__(f"vehicle left GUIDED during the move, now in {mode}")
+    telemetry holds what was observed: at least mode and armed, plus north_m, east_m,
+    alt_m and boot_ms (None when no position arrived with that heartbeat). The guard
+    decides from this observation alone, so a failed follow-up read cannot turn it
+    into an RTL command. rule is the gate rule name the guard reports as abort_rule.
+    """
+
+    rule = "flight_state"
+
+    def __init__(self, message: str, telemetry: dict):
+        super().__init__(message)
         self.telemetry = telemetry
+
+
+class FlightModeChanged(FlightStateChanged):
+    """An armed vehicle reported a mode other than GUIDED: a failsafe or a pilot took over."""
+
+    rule = "flight_mode"
+
+
+class VehicleDisarmed(FlightStateChanged):
+    """The vehicle reported that it is disarmed."""
+
+    rule = "armed_state"
 
 
 class Vehicle(Protocol):
     """What the guard needs from a vehicle. takeoff and goto_ned block until done or raise.
+
+    They raise FlightStateChanged when they see for themselves that a failsafe or a pilot
+    changed the mode, or that the vehicle disarmed. Any other exception is an adapter error.
 
     telemetry() returns a dict with these keys (None when unknown):
     north_m, east_m, alt_m (metres from home, alt positive up), battery_pct,

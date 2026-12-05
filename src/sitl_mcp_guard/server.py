@@ -2,6 +2,8 @@
 
 Run offline:  python -m sitl_mcp_guard.server --backend fake
 Run on SITL:  python -m sitl_mcp_guard.server --backend sitl --connect udpin:127.0.0.1:14550
+
+--checkpoint-key-file or --checkpoint-key-env turns on the signed audit checkpoint (see audit.py).
 """
 
 from __future__ import annotations
@@ -16,7 +18,7 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import StrictFloat, StrictInt
 
 from sitl_mcp_guard.adapters import Vehicle, require_loopback_url
-from sitl_mcp_guard.audit import AuditLog
+from sitl_mcp_guard.audit import AuditLog, add_key_arguments, load_key
 from sitl_mcp_guard.guard import Guard
 from sitl_mcp_guard.safety_gate import SafetyPolicy, policy_problem
 
@@ -43,12 +45,18 @@ def _entered_tool() -> None:
         state["entered"] = True
 
 
-def build_server(vehicle: Vehicle, policy: SafetyPolicy | None = None, audit_path="audit.jsonl") -> MCPServer:
+def build_server(
+    vehicle: Vehicle,
+    policy: SafetyPolicy | None = None,
+    audit_path="audit.jsonl",
+    checkpoint_key: bytes | str | None = None,
+    checkpoint_path=None,
+) -> MCPServer:
     policy = SafetyPolicy() if policy is None else policy
     problem = policy_problem(policy)
     if problem is not None:
         raise ValueError(f"invalid safety policy: {problem}")
-    guard = Guard(vehicle, policy, AuditLog(audit_path))
+    guard = Guard(vehicle, policy, AuditLog(audit_path, checkpoint_key, checkpoint_path))
 
     async def audit_rejected_calls(ctx, call_next):
         """The SDK refuses a call with wrong argument types before any tool runs. Audit that as a DENY."""
@@ -138,9 +146,14 @@ def main() -> None:
     parser.add_argument("--connect", default="udpin:127.0.0.1:14550", help="loopback pymavlink URL of the SITL vehicle")
     parser.add_argument("--audit", default="audit.jsonl", help="audit log path (appended, never truncated)")
     parser.add_argument("--policy", help="JSON file with SafetyPolicy fields that replace the defaults")
+    add_key_arguments(parser, prefix="checkpoint-")  # --checkpoint-key-file | --checkpoint-key-env
+    parser.add_argument("--checkpoint-path", help="signed checkpoint file (default: the audit path plus .checkpoint.json)")
     args = parser.parse_args()
+    if args.checkpoint_path is not None and args.key_file is None and args.key_env is None:
+        parser.error("--checkpoint-path needs --checkpoint-key-file or --checkpoint-key-env")
 
     policy = load_policy(args.policy) if args.policy else SafetyPolicy()
+    checkpoint_key = load_key(args)  # None: the audit log is written exactly as before, without a checkpoint
     if args.backend == "sitl":
         require_loopback_url(args.connect)  # checked before pymavlink is even imported
         from sitl_mcp_guard.adapters.sitl_mavlink import SitlMavlinkVehicle
@@ -150,7 +163,7 @@ def main() -> None:
         from sitl_mcp_guard.adapters.fake_vehicle import FakeVehicle
 
         vehicle = FakeVehicle()
-    build_server(vehicle, policy, args.audit).run("stdio")
+    build_server(vehicle, policy, args.audit, checkpoint_key, args.checkpoint_path).run("stdio")
 
 
 if __name__ == "__main__":

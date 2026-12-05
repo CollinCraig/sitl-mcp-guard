@@ -1,25 +1,51 @@
-"""Append-only JSONL audit log with a hash chain.
+"""Append-only JSONL audit log with a hash chain and an optional signed checkpoint.
 
 Each line stores the SHA-256 of the line before it, so an edited, removed or
 reordered line is detected by verify(). The chain makes changes evident. It does
-not stop someone who can rewrite the whole file, and it cannot see that complete
-lines were cut off the end: compare the head hash with one recorded elsewhere.
+not stop someone who can rewrite the whole file, and by itself it cannot see that
+complete lines were cut off the end.
 
-Verify a log:  python -m sitl_mcp_guard.audit verify PATH
+The optional checkpoint closes that gap for a reader who holds a secret key. It is
+a small JSON file beside the log (PATH.checkpoint.json) with the record count, the
+hash of the last line, a timestamp and an HMAC-SHA256 over those three values. An
+AuditLog opened with a key rewrites it after every append. verify_checkpoint() then
+fails when the log is shorter than the checkpoint says (records cut off the end),
+longer (records appended without the key) or different (rewritten). The key is
+never written to the log or to the checkpoint.
+
+Limits: someone who can read the key can sign anything, so keep the key file away
+from the log. Someone who saved an older checkpoint can put it back with the log
+cut to match, and that pair verifies: only the signed ts shows the older time.
+
+Verify a log:        python -m sitl_mcp_guard.audit verify PATH
+With a checkpoint:   python -m sitl_mcp_guard.audit verify PATH --key-file KEYFILE
+Sign an intact log:  python -m sitl_mcp_guard.audit checkpoint PATH --key-file KEYFILE
+
+--key-env NAME reads the key from an environment variable instead (its UTF-8 bytes,
+unchanged). A key file is read as raw bytes and trailing CR and LF bytes are
+removed, so a file that holds the same text with or without a final newline gives
+the same key. The key is never taken from a command line value.
 """
 
 from __future__ import annotations
 
+import argparse
 import hashlib
+import hmac
 import json
 import math
 import os
+import re
 import sys
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
 GENESIS = "0" * 64
+CHECKPOINT_VERSION = 1
+_CHECKPOINT_FIELDS = {"version", "record_count", "tail_sha256", "ts", "hmac_sha256"}
+_SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 
 
 def _plain(value):
@@ -39,12 +65,32 @@ def _reject_constant(name: str):
     raise ValueError(f"{name} is not standard JSON")
 
 
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
 class AuditLog:
-    def __init__(self, path):
+    """One writer for one log file.
+
+    Without checkpoint_key nothing but the JSONL file is read or written. With a key, the
+    signed checkpoint is rewritten after every append. Opening a log that already has records
+    then requires a checkpoint that matches it: a log that was cut short, extended without
+    the key or left without its checkpoint is refused, not signed again. Sign such a log on
+    purpose with write_checkpoint() or the checkpoint command.
+    """
+
+    def __init__(self, path, checkpoint_key: bytes | str | None = None, checkpoint_path: Path | str | None = None):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._count, self._head = scan(self.path) if self.path.exists() else (0, GENESIS)
+        self._checkpoint_key = None if checkpoint_key is None else _key_bytes(checkpoint_key)
+        self.checkpoint_path = None
+        if self._checkpoint_key is not None:
+            self.checkpoint_path = default_checkpoint_path(self.path) if checkpoint_path is None else Path(checkpoint_path)
+            self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+            if self._count or self.checkpoint_path.exists():
+                check_checkpoint(self._count, self._head, self._checkpoint_key, self.checkpoint_path)
 
     def append(self, record: dict) -> None:
         with self._lock:  # one writer at a time, so seq and prev_sha256 stay in step with the file
@@ -52,7 +98,7 @@ class AuditLog:
                 **_plain(record),
                 # Chain fields go last, so a record that carries the same keys cannot replace them.
                 "seq": self._count,
-                "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                "ts": _now(),
                 "prev_sha256": self._head,
             }
             line = json.dumps(entry, sort_keys=True, allow_nan=False)
@@ -62,6 +108,8 @@ class AuditLog:
                 os.fsync(handle.fileno())
             self._count += 1
             self._head = hashlib.sha256(line.encode("utf-8")).hexdigest()
+            if self._checkpoint_key is not None:
+                _store_checkpoint(self.checkpoint_path, self._checkpoint_key, self._count, self._head)
 
 
 def read(path) -> list[dict]:
@@ -115,17 +163,179 @@ def verify(path) -> int:
     return scan(path)[0]
 
 
-def main(argv: list[str] | None = None) -> int:
-    argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 2 or argv[0] != "verify":
-        print("usage: python -m sitl_mcp_guard.audit verify PATH", file=sys.stderr)
-        return 2
+# ---- signed checkpoint ----
+
+
+def default_checkpoint_path(log_path) -> Path:
+    return Path(f"{log_path}.checkpoint.json")
+
+
+def _key_bytes(key) -> bytes:
+    """The HMAC key as bytes. A str is encoded as UTF-8. Anything else, and an empty key, is refused."""
+    if isinstance(key, str):
+        key = key.encode("utf-8")
+    if not isinstance(key, bytes):
+        raise ValueError("checkpoint key must be bytes or str")
+    if not key:
+        raise ValueError("checkpoint key must not be empty")
+    return key
+
+
+def _sign(key: bytes, record_count: int, tail_sha256: str, ts: str) -> str:
+    payload = f"sitl-mcp-guard:audit-checkpoint:v1\n{record_count}\n{tail_sha256}\n{ts}".encode("utf-8")
+    return hmac.new(key, payload, hashlib.sha256).hexdigest()
+
+
+def _store_checkpoint(path: Path, key: bytes, record_count: int, tail_sha256: str) -> dict:
+    """Sign (record_count, tail_sha256) and replace the checkpoint file in one step.
+
+    The new content goes to a temporary file in the same directory, is flushed and synced,
+    and is then renamed over the old file. A crash leaves the old checkpoint or the new one.
+    """
+    ts = _now()
+    checkpoint = {
+        "version": CHECKPOINT_VERSION,
+        "record_count": record_count,
+        "tail_sha256": tail_sha256,
+        "ts": ts,
+        "hmac_sha256": _sign(key, record_count, tail_sha256, ts),
+    }
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=f"{path.name}.", suffix=".tmp")
     try:
-        count, head = scan(argv[1])
+        with open(descriptor, "w", encoding="utf-8", newline="\n") as handle:
+            handle.write(json.dumps(checkpoint, sort_keys=True) + "\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
+    return checkpoint
+
+
+def _load_checkpoint(path: Path) -> dict:
+    """Read a checkpoint file and check its shape. The signature is checked by the caller."""
+    try:
+        text = Path(path).read_bytes().decode("utf-8")
+    except FileNotFoundError:
+        raise ValueError(f"audit checkpoint {path} does not exist") from None
+    try:
+        checkpoint = json.loads(text, parse_constant=_reject_constant)
+    except ValueError as exc:
+        raise ValueError(f"audit checkpoint is not valid JSON: {exc}") from None
+    if not isinstance(checkpoint, dict) or set(checkpoint) != _CHECKPOINT_FIELDS:
+        raise ValueError(f"audit checkpoint must be one JSON object with exactly: {', '.join(sorted(_CHECKPOINT_FIELDS))}")
+    if type(checkpoint["version"]) is not int or checkpoint["version"] != CHECKPOINT_VERSION:
+        raise ValueError(f"audit checkpoint version {checkpoint['version']!r} is not supported")
+    if type(checkpoint["record_count"]) is not int or checkpoint["record_count"] < 0:
+        raise ValueError("audit checkpoint record_count is not a non-negative integer")
+    for name in ("tail_sha256", "hmac_sha256"):
+        if not isinstance(checkpoint[name], str) or _SHA256_HEX.fullmatch(checkpoint[name]) is None:
+            raise ValueError(f"audit checkpoint {name} is not 64 lowercase hex digits")
+    if not isinstance(checkpoint["ts"], str) or not checkpoint["ts"]:
+        raise ValueError("audit checkpoint ts is not a non-empty string")
+    return checkpoint
+
+
+def check_checkpoint(actual_count: int, actual_head: str, key, checkpoint_path) -> dict:
+    """Compare an already scanned log state with its checkpoint. Return the checkpoint or raise ValueError."""
+    key = _key_bytes(key)
+    checkpoint = _load_checkpoint(Path(checkpoint_path))
+    record_count, tail_sha256 = checkpoint["record_count"], checkpoint["tail_sha256"]
+    expected = _sign(key, record_count, tail_sha256, checkpoint["ts"])
+    if not hmac.compare_digest(expected, checkpoint["hmac_sha256"]):
+        raise ValueError("audit checkpoint HMAC does not match: wrong key or altered checkpoint")
+    if actual_count < record_count:
+        raise ValueError(f"audit log truncated: checkpoint expects {record_count} records, log has {actual_count}")
+    if actual_count > record_count:
+        raise ValueError(
+            f"audit checkpoint mismatch: log has {actual_count} records, checkpoint covers {record_count} "
+            "(records were appended without a checkpoint)"
+        )
+    if actual_head != tail_sha256:
+        raise ValueError("audit checkpoint mismatch: the last record differs from the signed one (log was rewritten)")
+    return checkpoint
+
+
+def write_checkpoint(log_path, key, checkpoint_path=None) -> dict:
+    """Sign the current state of an intact log. A broken chain raises ValueError and nothing is written."""
+    key = _key_bytes(key)
+    count, head = scan(log_path)
+    target = default_checkpoint_path(log_path) if checkpoint_path is None else Path(checkpoint_path)
+    return _store_checkpoint(target, key, count, head)
+
+
+def verify_checkpoint(log_path, key, checkpoint_path=None) -> tuple[int, str]:
+    """Verify the chain, then the signed checkpoint against it. Return (record count, head hash).
+
+    Raises ValueError for a broken chain, a missing or malformed checkpoint, a wrong key,
+    a log with fewer records than were signed (cut off at the end), a log with more
+    records than were signed, or a log whose last record is not the signed one.
+    """
+    key = _key_bytes(key)
+    count, head = scan(log_path)
+    check_checkpoint(count, head, key, default_checkpoint_path(log_path) if checkpoint_path is None else checkpoint_path)
+    return count, head
+
+
+# ---- command line ----
+
+
+def add_key_arguments(parser: argparse.ArgumentParser, required: bool = False, prefix: str = "") -> None:
+    """Add the two ways to name the checkpoint key. The key itself is never a command line value."""
+    source = parser.add_mutually_exclusive_group(required=required)
+    source.add_argument(f"--{prefix}key-file", dest="key_file", type=Path, metavar="PATH",
+                        help="file that holds the checkpoint key (raw bytes, trailing CR and LF removed)")
+    source.add_argument(f"--{prefix}key-env", dest="key_env", metavar="ENV_VAR",
+                        help="environment variable that holds the checkpoint key (UTF-8)")
+
+
+def load_key(args: argparse.Namespace) -> bytes | None:
+    """Return the key named by --key-file or --key-env, or None when neither was given."""
+    if args.key_file is not None:
+        return _key_bytes(args.key_file.read_bytes().rstrip(b"\r\n"))
+    if args.key_env is not None:
+        value = os.environ.get(args.key_env)
+        if not value:
+            raise ValueError(f"environment variable {args.key_env} is not set or is empty")
+        return _key_bytes(value)
+    return None
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="python -m sitl_mcp_guard.audit", description="Verify or sign an audit log.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    verifier = commands.add_parser("verify", help="check the hash chain and, with a key, the signed checkpoint")
+    signer = commands.add_parser("checkpoint", help="sign the current state of an intact log")
+    for command in (verifier, signer):
+        command.add_argument("path", metavar="PATH", help="audit log (JSONL)")
+        command.add_argument("--checkpoint", type=Path, metavar="PATH", help="checkpoint file (default: PATH.checkpoint.json)")
+        add_key_arguments(command, required=command is signer)
+    try:
+        args = parser.parse_args(sys.argv[1:] if argv is None else [str(item) for item in argv])
+        if args.command == "verify" and args.checkpoint is not None and args.key_file is None and args.key_env is None:
+            parser.error("--checkpoint needs --key-file or --key-env")
+    except SystemExit as stop:  # argparse already printed the usage text
+        return stop.code if isinstance(stop.code, int) else 2
+    try:
+        key = load_key(args)
+        if args.command == "checkpoint":
+            written = write_checkpoint(args.path, key, args.checkpoint)
+            target = default_checkpoint_path(args.path) if args.checkpoint is None else args.checkpoint
+            print(f"OK: {args.path}: {written['record_count']} records, head {written['tail_sha256']} "
+                  f"(checkpoint written to {target})")
+        elif key is not None:
+            count, head = verify_checkpoint(args.path, key, args.checkpoint)
+            print(f"OK: {args.path}: {count} records, head {head} (checkpoint verified)")
+        else:
+            count, head = scan(args.path)
+            print(f"OK: {args.path}: {count} records, chain intact, head sha256 {head}")
     except (OSError, ValueError) as exc:
-        print(f"FAILED: {argv[1]}: {exc}", file=sys.stderr)
+        print(f"FAILED: {args.path}: {exc}", file=sys.stderr)
         return 1
-    print(f"OK: {argv[1]}: {count} records, chain intact, head sha256 {head}")
     return 0
 
 

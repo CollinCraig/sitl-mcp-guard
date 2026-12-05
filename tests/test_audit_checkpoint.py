@@ -1,0 +1,563 @@
+"""The optional HMAC-SHA256 checkpoint beside an audit log.
+
+The hash chain alone cannot see that complete records were cut off the end. These tests
+pin down that the signed checkpoint can, what else it catches, and that a log written
+without a key behaves exactly as before.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+from mcp import Client
+
+from sitl_mcp_guard import audit, server
+from sitl_mcp_guard.adapters.fake_vehicle import FakeVehicle
+
+KEY = b"correct horse battery staple"
+EVIDENCE = Path(__file__).resolve().parents[1] / "evidence"
+RECORDED = sorted(EVIDENCE.glob("**/audit.jsonl"))
+
+
+def write_log(path, records=3, **options) -> audit.AuditLog:
+    log = audit.AuditLog(path, **options)
+    for number in range(records):
+        log.append({"event": "observation", "label": f"sample {number}"})
+    return log
+
+
+@pytest.fixture
+def signed(tmp_path) -> Path:
+    path = tmp_path / "audit.jsonl"
+    write_log(path, checkpoint_key=KEY)
+    return path
+
+
+def checkpoint_of(path) -> dict:
+    return json.loads(audit.default_checkpoint_path(path).read_text(encoding="utf-8"))
+
+
+def rewrite_checkpoint(path, **changes) -> None:
+    audit.default_checkpoint_path(path).write_text(json.dumps({**checkpoint_of(path), **changes}), encoding="utf-8")
+
+
+def drop_last_record(path) -> None:
+    lines = path.read_bytes().splitlines(keepends=True)
+    path.write_bytes(b"".join(lines[:-1]))
+
+
+# ---- format ----
+
+
+def test_default_checkpoint_path_is_beside_the_log(tmp_path):
+    assert audit.default_checkpoint_path("runs/audit.jsonl") == Path("runs/audit.jsonl.checkpoint.json")
+    assert audit.default_checkpoint_path(tmp_path / "a.jsonl") == tmp_path / "a.jsonl.checkpoint.json"
+    assert audit.CHECKPOINT_VERSION == 1
+
+
+def test_every_append_signs_the_new_count_and_head(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    log = audit.AuditLog(path, checkpoint_key=KEY)
+    assert not audit.default_checkpoint_path(path).exists()  # nothing is written before the first record
+    for expected in (1, 2, 3):
+        log.append({"event": "observation", "label": "x"})
+        checkpoint = checkpoint_of(path)
+        assert (checkpoint["record_count"], checkpoint["tail_sha256"]) == audit.scan(path) == (expected, log._head)
+        assert audit.verify_checkpoint(path, KEY) == audit.scan(path)
+
+
+def test_the_checkpoint_holds_exactly_the_documented_fields_and_signature(signed):
+    checkpoint = checkpoint_of(signed)
+    assert set(checkpoint) == {"version", "record_count", "tail_sha256", "ts", "hmac_sha256"}
+    count, head = audit.scan(signed)
+    assert (checkpoint["version"], checkpoint["record_count"], checkpoint["tail_sha256"]) == (1, count, head)
+    assert checkpoint["ts"].endswith("+00:00")  # UTC, ISO 8601
+    payload = f"sitl-mcp-guard:audit-checkpoint:v1\n{count}\n{head}\n{checkpoint['ts']}".encode("utf-8")
+    assert checkpoint["hmac_sha256"] == hmac.new(KEY, payload, hashlib.sha256).hexdigest()
+
+
+def test_the_key_never_reaches_the_log_the_checkpoint_or_a_leftover_file(signed):
+    for item in signed.parent.iterdir():
+        assert KEY not in item.read_bytes(), item.name
+    assert sorted(item.name for item in signed.parent.iterdir()) == ["audit.jsonl", "audit.jsonl.checkpoint.json"]
+
+
+def test_a_str_key_is_its_utf8_bytes(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    write_log(path, checkpoint_key="schlüssel")
+    assert audit.verify_checkpoint(path, "schlüssel".encode("utf-8")) == audit.scan(path)
+    with pytest.raises(ValueError, match="HMAC does not match"):
+        audit.verify_checkpoint(path, "schlüssel".encode("latin-1"))
+
+
+@pytest.mark.parametrize("key", [b"", "", 12345, 1.5, ["k"], bytearray(b"key"), True])
+def test_an_empty_key_or_a_key_of_the_wrong_type_is_refused_everywhere(tmp_path, key):
+    path = tmp_path / "audit.jsonl"
+    with pytest.raises(ValueError, match="checkpoint key must"):
+        audit.AuditLog(path, checkpoint_key=key)
+    write_log(path)
+    for call in (audit.write_checkpoint, audit.verify_checkpoint):
+        with pytest.raises(ValueError, match="checkpoint key must"):
+            call(path, key)
+    assert not audit.default_checkpoint_path(path).exists()
+
+
+def test_a_custom_checkpoint_path_is_used_and_its_directory_created(tmp_path):
+    path, sidecar = tmp_path / "audit.jsonl", tmp_path / "signed" / "head.json"
+    write_log(path, checkpoint_key=KEY, checkpoint_path=sidecar)
+    assert sidecar.exists() and not audit.default_checkpoint_path(path).exists()
+    assert audit.verify_checkpoint(path, KEY, sidecar) == audit.scan(path)
+    assert audit.verify_checkpoint(path, KEY, str(sidecar)) == audit.scan(path)
+    with pytest.raises(ValueError, match="does not exist"):
+        audit.verify_checkpoint(path, KEY)
+
+
+# ---- what the checkpoint catches ----
+
+
+def test_tail_truncation_passes_the_chain_and_fails_the_checkpoint(signed):
+    drop_last_record(signed)
+    assert audit.verify(signed) == 2  # the documented blind spot of the chain alone
+    with pytest.raises(ValueError, match="audit log truncated: checkpoint expects 3 records, log has 2"):
+        audit.verify_checkpoint(signed, KEY)
+    signed.write_bytes(b"")
+    assert audit.verify(signed) == 0
+    with pytest.raises(ValueError, match="audit log truncated: checkpoint expects 3 records, log has 0"):
+        audit.verify_checkpoint(signed, KEY)
+
+
+def test_a_rewritten_log_with_a_rebuilt_chain_is_caught(signed, tmp_path):
+    forged = tmp_path / "forged.jsonl"
+    write_log(forged)  # same number of records, a valid chain, different content
+    signed.write_bytes(forged.read_bytes())
+    assert audit.verify(signed) == 3
+    with pytest.raises(ValueError, match="checkpoint mismatch: the last record differs"):
+        audit.verify_checkpoint(signed, KEY)
+
+
+def test_a_record_appended_without_the_key_is_caught(signed):
+    audit.AuditLog(signed).append({"event": "observation", "label": "unsigned"})
+    assert audit.verify(signed) == 4
+    with pytest.raises(ValueError, match="checkpoint mismatch: log has 4 records, checkpoint covers 3"):
+        audit.verify_checkpoint(signed, KEY)
+
+
+def test_a_wrong_key_is_caught(signed):
+    with pytest.raises(ValueError, match="HMAC does not match"):
+        audit.verify_checkpoint(signed, KEY + b"!")
+    with pytest.raises(ValueError, match="HMAC does not match"):
+        audit.verify_checkpoint(signed, KEY.decode().upper())
+
+
+def test_a_broken_chain_is_reported_before_the_checkpoint_is_read(signed):
+    lines = signed.read_bytes().splitlines(keepends=True)
+    signed.write_bytes(b"".join([lines[0], lines[2]]))
+    audit.default_checkpoint_path(signed).unlink()
+    with pytest.raises(ValueError, match="audit chain is broken at line 2"):
+        audit.verify_checkpoint(signed, KEY)
+
+
+@pytest.mark.parametrize("field,value,message", [
+    ("record_count", 2, "HMAC does not match"),  # a lower count would hide a truncation
+    ("record_count", 4, "HMAC does not match"),
+    ("tail_sha256", "0" * 64, "HMAC does not match"),
+    ("ts", "2026-01-01T00:00:00.000+00:00", "HMAC does not match"),
+    ("hmac_sha256", "0" * 64, "HMAC does not match"),
+    ("version", 2, "version 2 is not supported"),
+    ("version", True, "version True is not supported"),  # True == 1 in Python
+    ("version", 1.0, "version 1.0 is not supported"),
+    ("version", "1", "version '1' is not supported"),
+    ("record_count", -1, "record_count is not a non-negative integer"),
+    ("record_count", 3.0, "record_count is not a non-negative integer"),
+    ("record_count", True, "record_count is not a non-negative integer"),
+    ("record_count", "3", "record_count is not a non-negative integer"),
+    ("record_count", None, "record_count is not a non-negative integer"),
+    ("tail_sha256", "A" * 64, "tail_sha256 is not 64 lowercase hex digits"),
+    ("tail_sha256", "a" * 63, "tail_sha256 is not 64 lowercase hex digits"),
+    ("tail_sha256", "a" * 64 + "\n", "tail_sha256 is not 64 lowercase hex digits"),
+    ("tail_sha256", None, "tail_sha256 is not 64 lowercase hex digits"),
+    ("hmac_sha256", "g" * 64, "hmac_sha256 is not 64 lowercase hex digits"),
+    ("hmac_sha256", 0, "hmac_sha256 is not 64 lowercase hex digits"),
+    ("ts", "", "ts is not a non-empty string"),
+    ("ts", 20261204, "ts is not a non-empty string"),
+])
+def test_a_tampered_checkpoint_field_is_caught(signed, field, value, message):
+    rewrite_checkpoint(signed, **{field: value})
+    with pytest.raises(ValueError, match=message):
+        audit.verify_checkpoint(signed, KEY)
+
+
+def test_an_uppercase_signature_of_the_right_value_is_still_refused(signed):
+    rewrite_checkpoint(signed, hmac_sha256=checkpoint_of(signed)["hmac_sha256"].upper())
+    with pytest.raises(ValueError, match="hmac_sha256 is not 64 lowercase hex digits"):
+        audit.verify_checkpoint(signed, KEY)
+
+
+@pytest.mark.parametrize("content,message", [
+    (b"", "not valid JSON"),
+    (b"{", "not valid JSON"),
+    (b"\xff\xfe", "utf-8"),
+    (b"[]", "must be one JSON object"),
+    (b"null", "must be one JSON object"),
+    (b'{"version": 1}', "must be one JSON object with exactly"),
+    (b'{"version": NaN, "record_count": 3, "tail_sha256": "", "ts": "", "hmac_sha256": ""}', "NaN is not standard JSON"),
+])
+def test_a_corrupt_checkpoint_is_caught(signed, content, message):
+    audit.default_checkpoint_path(signed).write_bytes(content)
+    with pytest.raises(ValueError, match=message):
+        audit.verify_checkpoint(signed, KEY)
+
+
+def test_an_extra_unsigned_field_in_the_checkpoint_is_refused(signed):
+    rewrite_checkpoint(signed, note="looks fine")
+    with pytest.raises(ValueError, match="must be one JSON object with exactly"):
+        audit.verify_checkpoint(signed, KEY)
+
+
+def test_a_missing_checkpoint_is_caught(signed):
+    audit.default_checkpoint_path(signed).unlink()
+    with pytest.raises(ValueError, match="does not exist"):
+        audit.verify_checkpoint(signed, KEY)
+
+
+def test_the_signature_is_compared_in_constant_time(signed, monkeypatch):
+    calls = []
+    real = hmac.compare_digest
+    monkeypatch.setattr(audit.hmac, "compare_digest", lambda a, b: calls.append((a, b)) or real(a, b))
+    audit.verify_checkpoint(signed, KEY)
+    assert len(calls) == 1 and calls[0][1] == checkpoint_of(signed)["hmac_sha256"]
+
+
+# ---- writing ----
+
+
+def test_the_checkpoint_is_replaced_atomically_and_synced(signed, monkeypatch):
+    synced, replaced = [], []
+    real_fsync, real_replace = os.fsync, os.replace
+    monkeypatch.setattr(audit.os, "fsync", lambda fd: synced.append(fd) or real_fsync(fd))
+
+    def replace(source, target):
+        source = Path(source)
+        # The complete new checkpoint is on disk in the same directory before the swap.
+        assert source.parent == signed.parent and source.name.startswith("audit.jsonl.checkpoint.json.")
+        assert json.loads(source.read_text(encoding="utf-8"))["record_count"] == 4
+        assert checkpoint_of(signed)["record_count"] == 3  # the old one is still whole
+        replaced.append((source, Path(target)))
+        real_replace(source, target)
+
+    monkeypatch.setattr(audit.os, "replace", replace)
+    audit.AuditLog(signed, checkpoint_key=KEY).append({"event": "observation", "label": "fourth"})
+    assert len(synced) == 2  # the log record first, then the temporary checkpoint file
+    assert [target for _, target in replaced] == [audit.default_checkpoint_path(signed)]
+    assert audit.verify_checkpoint(signed, KEY)[0] == 4
+    assert len(list(signed.parent.iterdir())) == 2
+
+
+def test_a_failed_checkpoint_write_keeps_the_old_checkpoint_and_leaves_no_temporary_file(signed, monkeypatch):
+    log = audit.AuditLog(signed, checkpoint_key=KEY)
+    before = audit.default_checkpoint_path(signed).read_bytes()
+
+    def refuse(source, target):
+        raise PermissionError("checkpoint is locked")
+
+    monkeypatch.setattr(audit.os, "replace", refuse)
+    with pytest.raises(PermissionError):
+        log.append({"event": "observation", "label": "fourth"})
+    monkeypatch.undo()
+    assert audit.default_checkpoint_path(signed).read_bytes() == before
+    assert sorted(item.name for item in signed.parent.iterdir()) == ["audit.jsonl", "audit.jsonl.checkpoint.json"]
+    # The record is in the log, the old checkpoint does not cover it, and that is reported.
+    with pytest.raises(ValueError, match="log has 4 records, checkpoint covers 3"):
+        audit.verify_checkpoint(signed, KEY)
+    log.append({"event": "observation", "label": "fifth"})  # the writer's state still matches the file
+    assert audit.verify_checkpoint(signed, KEY)[0] == 5
+
+
+def test_concurrent_appends_leave_a_checkpoint_for_the_last_record(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    log = audit.AuditLog(path, checkpoint_key=KEY)
+    threads = [threading.Thread(target=lambda: [log.append({"event": "observation"}) for _ in range(10)]) for _ in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert audit.verify_checkpoint(path, KEY)[0] == 40
+
+
+def test_write_checkpoint_signs_an_existing_log_and_refuses_a_broken_one(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    write_log(path)
+    written = audit.write_checkpoint(path, KEY)
+    assert written == checkpoint_of(path) and written["record_count"] == 3
+    assert audit.verify_checkpoint(path, KEY) == (3, written["tail_sha256"])
+    lines = path.read_bytes().splitlines(keepends=True)
+    path.write_bytes(b"".join(reversed(lines)))
+    before = audit.default_checkpoint_path(path).read_bytes()
+    with pytest.raises(ValueError, match="audit chain is broken"):
+        audit.write_checkpoint(path, KEY)
+    assert audit.default_checkpoint_path(path).read_bytes() == before
+    with pytest.raises(OSError):
+        audit.write_checkpoint(tmp_path / "missing.jsonl", KEY)
+    assert not audit.default_checkpoint_path(tmp_path / "missing.jsonl").exists()
+
+
+def test_an_empty_log_can_be_signed_and_verified(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    path.write_bytes(b"")
+    assert audit.write_checkpoint(path, KEY)["tail_sha256"] == audit.GENESIS
+    assert audit.verify_checkpoint(path, KEY) == (0, audit.GENESIS)
+
+
+# ---- opening a log with a key ----
+
+
+def test_reopening_a_signed_log_continues_it(signed):
+    audit.AuditLog(signed, checkpoint_key=KEY).append({"event": "observation", "label": "next run"})
+    assert audit.verify_checkpoint(signed, KEY)[0] == 4
+
+
+def test_a_writer_refuses_to_sign_over_a_truncated_log(signed):
+    """Appending would replace the only evidence of the cut with a checkpoint for the shorter log."""
+    drop_last_record(signed)
+    before = audit.default_checkpoint_path(signed).read_bytes()
+    with pytest.raises(ValueError, match="audit log truncated: checkpoint expects 3 records, log has 2"):
+        audit.AuditLog(signed, checkpoint_key=KEY)
+    signed.unlink()  # the whole log removed, the checkpoint left behind
+    with pytest.raises(ValueError, match="audit log truncated: checkpoint expects 3 records, log has 0"):
+        audit.AuditLog(signed, checkpoint_key=KEY)
+    assert audit.default_checkpoint_path(signed).read_bytes() == before and not signed.exists()
+
+
+@pytest.mark.parametrize("damage,message", [
+    (lambda path: audit.AuditLog(path).append({"event": "observation"}), "checkpoint covers 3"),
+    (lambda path: audit.default_checkpoint_path(path).unlink(), "does not exist"),
+    (lambda path: audit.default_checkpoint_path(path).write_bytes(b"{}"), "must be one JSON object"),
+])
+def test_a_writer_refuses_a_log_its_checkpoint_does_not_cover(signed, damage, message):
+    damage(signed)
+    with pytest.raises(ValueError, match=message):
+        audit.AuditLog(signed, checkpoint_key=KEY)
+    with pytest.raises(ValueError):
+        audit.AuditLog(signed, checkpoint_key=b"another key")
+    audit.write_checkpoint(signed, KEY)  # the operator signs the current state on purpose
+    audit.AuditLog(signed, checkpoint_key=KEY).append({"event": "observation"})
+    assert audit.verify_checkpoint(signed, KEY)[0] == audit.verify(signed)
+
+
+def test_a_writer_with_the_wrong_key_is_refused(signed):
+    with pytest.raises(ValueError, match="HMAC does not match"):
+        audit.AuditLog(signed, checkpoint_key=b"another key")
+
+
+# ---- no key: nothing changes ----
+
+
+def test_without_a_key_no_checkpoint_is_written_or_read(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    log = write_log(path)
+    assert log.checkpoint_path is None
+    assert [item.name for item in tmp_path.iterdir()] == ["audit.jsonl"]
+    audit.default_checkpoint_path(path).write_bytes(b"not a checkpoint")  # ignored by an unsigned writer and verifier
+    audit.AuditLog(path, checkpoint_path=tmp_path / "unused.json").append({"event": "observation"})
+    assert audit.verify(path) == 4 and audit.main(["verify", path]) == 0
+    assert not (tmp_path / "unused.json").exists()
+    assert audit.default_checkpoint_path(path).read_bytes() == b"not a checkpoint"
+
+
+def test_signed_and_unsigned_writers_produce_the_same_log_lines(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit, "_now", lambda: "2026-12-04T00:00:00.000+00:00")
+    write_log(tmp_path / "plain.jsonl")
+    write_log(tmp_path / "signed.jsonl", checkpoint_key=KEY)
+    assert (tmp_path / "plain.jsonl").read_bytes() == (tmp_path / "signed.jsonl").read_bytes()
+
+
+@pytest.mark.parametrize("path", RECORDED, ids=lambda path: path.parent.relative_to(EVIDENCE).as_posix())
+def test_recorded_unsigned_logs_verify_as_before_and_can_be_signed_elsewhere(path, tmp_path, capsys):
+    before = path.read_bytes()
+    count, head = audit.scan(path)
+    summary = json.loads((path.parent / "summary.json").read_text(encoding="utf-8"))
+    if "head_sha256" in summary:
+        assert (summary["records"], summary["head_sha256"]) == (count, head)
+    assert audit.main(["verify", str(path)]) == 0
+    assert capsys.readouterr().out == f"OK: {path}: {count} records, chain intact, head sha256 {head}\n"
+    sidecar = tmp_path / "recorded.checkpoint.json"  # never beside the recorded evidence
+    audit.write_checkpoint(path, KEY, sidecar)
+    assert audit.verify_checkpoint(path, KEY, sidecar) == (count, head)
+    assert path.read_bytes() == before and not audit.default_checkpoint_path(path).exists()
+
+
+def test_there_are_recorded_logs_to_check():
+    assert len(RECORDED) == 7
+
+
+# ---- command line ----
+
+
+@pytest.fixture
+def key_file(tmp_path) -> Path:
+    path = tmp_path / "checkpoint.key"
+    path.write_bytes(KEY + b"\n")
+    return path
+
+
+def test_cli_checkpoint_then_verify(tmp_path, key_file, capsys):
+    path = tmp_path / "audit.jsonl"
+    write_log(path)
+    count, head = audit.scan(path)
+    assert audit.main(["checkpoint", str(path), "--key-file", str(key_file)]) == 0
+    sidecar = audit.default_checkpoint_path(path)
+    assert capsys.readouterr().out == f"OK: {path}: {count} records, head {head} (checkpoint written to {sidecar})\n"
+    assert audit.main(["verify", str(path), "--key-file", str(key_file)]) == 0
+    assert capsys.readouterr().out == f"OK: {path}: {count} records, head {head} (checkpoint verified)\n"
+    assert audit.main(["verify", str(path)]) == 0  # the plain form is unchanged
+    assert capsys.readouterr().out == f"OK: {path}: {count} records, chain intact, head sha256 {head}\n"
+    assert audit.verify_checkpoint(path, KEY) == (count, head)  # the file key is the key without its final newline
+
+
+def test_cli_reports_truncation_only_when_a_key_is_given(signed, key_file, capsys):
+    drop_last_record(signed)
+    assert audit.main(["verify", str(signed)]) == 0
+    capsys.readouterr()
+    assert audit.main(["verify", str(signed), "--key-file", str(key_file)]) == 1
+    output = capsys.readouterr()
+    assert output.out == ""
+    assert output.err == f"FAILED: {signed}: audit log truncated: checkpoint expects 3 records, log has 2\n"
+
+
+@pytest.mark.parametrize("ending", [b"", b"\n", b"\r\n", b"\n\n"])
+def test_cli_key_file_ignores_only_trailing_line_endings(signed, tmp_path, ending, capsys):
+    key_file = tmp_path / "k"
+    key_file.write_bytes(KEY + ending)
+    assert audit.main(["verify", str(signed), "--key-file", str(key_file)]) == 0
+    key_file.write_bytes(b" " + KEY + ending)  # other whitespace is part of the key
+    assert audit.main(["verify", str(signed), "--key-file", str(key_file)]) == 1
+    assert "HMAC does not match" in capsys.readouterr().err
+
+
+def test_cli_key_file_may_hold_raw_bytes(tmp_path, capsys):
+    path, key_file = tmp_path / "audit.jsonl", tmp_path / "k"
+    raw = bytes(range(128, 160))  # not valid UTF-8
+    key_file.write_bytes(raw)
+    write_log(path)
+    assert audit.main(["checkpoint", str(path), "--key-file", str(key_file)]) == 0
+    assert audit.verify_checkpoint(path, raw) == audit.scan(path)
+
+
+def test_cli_key_from_the_environment_matches_the_same_key_from_a_file(tmp_path, key_file, capsys, monkeypatch):
+    path, sidecar = tmp_path / "audit.jsonl", tmp_path / "other.json"
+    write_log(path)
+    monkeypatch.setenv("GUARD_TEST_KEY", KEY.decode())
+    assert audit.main(["checkpoint", str(path), "--key-env", "GUARD_TEST_KEY", "--checkpoint", str(sidecar)]) == 0
+    assert sidecar.exists() and not audit.default_checkpoint_path(path).exists()
+    assert audit.main(["verify", str(path), "--key-file", str(key_file), "--checkpoint", str(sidecar)]) == 0
+    assert audit.main(["verify", str(path), "--key-env", "GUARD_TEST_KEY", "--checkpoint", str(sidecar)]) == 0
+    output = capsys.readouterr()
+    assert KEY.decode() not in output.out + output.err
+    assert audit.main(["verify", str(path), "--key-env", "GUARD_TEST_KEY"]) == 1  # no checkpoint at the default path
+    assert "does not exist" in capsys.readouterr().err
+
+
+def test_cli_key_failures_exit_1_and_write_nothing(tmp_path, capsys, monkeypatch):
+    path = tmp_path / "audit.jsonl"
+    write_log(path)
+    monkeypatch.delenv("GUARD_TEST_KEY", raising=False)
+    assert audit.main(["checkpoint", str(path), "--key-env", "GUARD_TEST_KEY"]) == 1
+    assert "GUARD_TEST_KEY is not set or is empty" in capsys.readouterr().err
+    monkeypatch.setenv("GUARD_TEST_KEY", "")
+    assert audit.main(["checkpoint", str(path), "--key-env", "GUARD_TEST_KEY"]) == 1
+    empty = tmp_path / "empty.key"
+    empty.write_bytes(b"\r\n")
+    assert audit.main(["checkpoint", str(path), "--key-file", str(empty)]) == 1
+    assert "checkpoint key must not be empty" in capsys.readouterr().err
+    assert audit.main(["checkpoint", str(path), "--key-file", str(tmp_path / "missing.key")]) == 1
+    assert audit.main(["checkpoint", str(tmp_path / "missing.jsonl"), "--key-file", str(empty)]) == 1
+    assert [item.name for item in tmp_path.iterdir() if "checkpoint.json" in item.name] == []
+
+
+def test_cli_refuses_to_sign_a_broken_chain(signed, key_file, capsys):
+    lines = signed.read_bytes().splitlines(keepends=True)
+    signed.write_bytes(b"".join(reversed(lines)))
+    before = audit.default_checkpoint_path(signed).read_bytes()
+    assert audit.main(["checkpoint", str(signed), "--key-file", str(key_file)]) == 1
+    assert "audit chain is broken" in capsys.readouterr().err
+    assert audit.default_checkpoint_path(signed).read_bytes() == before
+
+
+@pytest.mark.parametrize("arguments", [
+    [],
+    ["verify"],
+    ["check", "audit.jsonl"],
+    ["checkpoint", "audit.jsonl"],  # signing needs a key source
+    ["verify", "audit.jsonl", "extra"],
+    ["verify", "audit.jsonl", "--key-file", "a", "--key-env", "B"],  # one key source only
+    ["verify", "audit.jsonl", "--checkpoint", "c.json"],  # a checkpoint cannot be checked without a key
+    ["verify", "audit.jsonl", "--key", "secret"],  # the key is never a command line value
+    ["checkpoint", "audit.jsonl", "--key", "secret"],
+])
+def test_cli_usage_errors_exit_2(arguments, capsys):
+    assert audit.main(arguments) == 2
+    assert "usage: python -m sitl_mcp_guard.audit" in capsys.readouterr().err
+
+
+def test_cli_runs_as_a_module(signed, key_file):
+    import subprocess
+
+    command = [sys.executable, "-m", "sitl_mcp_guard.audit", "verify", str(signed), "--key-file", str(key_file)]
+    done = subprocess.run(command, capture_output=True, text=True)
+    assert done.returncode == 0 and done.stdout.rstrip().endswith("(checkpoint verified)")
+
+
+# ---- server ----
+
+
+def test_the_server_signs_its_audit_log_when_given_a_key(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    built = server.build_server(FakeVehicle(), None, path, checkpoint_key=KEY)
+
+    async def go():
+        async with Client(built) as client:
+            await client.call_tool("propose_takeoff", {"alt_m": 10})
+            await client.call_tool("propose_goto_ned", {"north_m": 200, "east_m": 0, "alt_m": 10})
+
+    asyncio.run(go())
+    assert audit.verify_checkpoint(path, KEY) == audit.scan(path) and audit.verify(path) == 3
+    drop_last_record(path)
+    with pytest.raises(ValueError, match="audit log truncated"):
+        server.build_server(FakeVehicle(), None, path, checkpoint_key=KEY)  # the next start refuses the cut log
+
+
+def test_the_server_command_line_passes_the_key_and_the_checkpoint_path(tmp_path, key_file, monkeypatch):
+    seen = []
+
+    class Stop(Exception):
+        pass
+
+    def build(vehicle, policy, audit_path, checkpoint_key=None, checkpoint_path=None):
+        seen.append((audit_path, checkpoint_key, checkpoint_path))
+        raise Stop
+
+    monkeypatch.setattr(server, "build_server", build)
+    base = ["sitl-mcp-guard", "--audit", str(tmp_path / "a.jsonl")]
+    for extra in ([], ["--checkpoint-key-file", str(key_file)],
+                  ["--checkpoint-key-env", "GUARD_TEST_KEY", "--checkpoint-path", str(tmp_path / "c.json")]):
+        monkeypatch.setenv("GUARD_TEST_KEY", "from the environment")
+        monkeypatch.setattr(sys, "argv", base + extra)
+        with pytest.raises(Stop):
+            server.main()
+    assert seen == [
+        (str(tmp_path / "a.jsonl"), None, None),
+        (str(tmp_path / "a.jsonl"), KEY, None),
+        (str(tmp_path / "a.jsonl"), b"from the environment", str(tmp_path / "c.json")),
+    ]
+    monkeypatch.setattr(sys, "argv", base + ["--checkpoint-path", str(tmp_path / "c.json")])
+    with pytest.raises(SystemExit) as stop:
+        server.main()
+    assert stop.value.code == 2
