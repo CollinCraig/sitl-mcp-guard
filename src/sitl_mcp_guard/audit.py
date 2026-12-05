@@ -46,19 +46,42 @@ GENESIS = "0" * 64
 CHECKPOINT_VERSION = 1
 _CHECKPOINT_FIELDS = {"version", "record_count", "tail_sha256", "ts", "hmac_sha256"}
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
+_MAX_DEPTH = 64  # a record nested deeper than this is cut off there: see _plain()
 
 
-def _plain(value):
-    """Make a value safe for strict JSON. NaN and infinity are not valid JSON numbers."""
+def _plain(value, depth: int = 0):
+    """Make any value safe for strict JSON, so that a record can always be written.
+
+    NaN and infinity are not valid JSON numbers and are stored as their repr. An integer with
+    more digits than Python converts to text, a key or an object that cannot be printed, and
+    anything nested deeper than _MAX_DEPTH are stored as a short description. Without that,
+    json.dumps() raises and the record, for example a denied proposal, is never logged.
+    """
+    if depth > _MAX_DEPTH:
+        return f"<nested deeper than {_MAX_DEPTH} levels>"
     if isinstance(value, float) and not math.isfinite(value):
         return repr(value)
     if isinstance(value, dict):
-        return {str(key): _plain(item) for key, item in value.items()}
+        return {_text(str, key): _plain(item, depth + 1) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
-        return [_plain(item) for item in value]
-    if value is None or isinstance(value, (bool, int, float, str)):
+        return [_plain(item, depth + 1) for item in value]
+    if isinstance(value, int) and not isinstance(value, bool):
+        try:
+            str(value)
+        except ValueError:  # over sys.get_int_max_str_digits() digits: json.dumps() would fail the same way
+            return f"<int of {value.bit_length()} bits>"
         return value
-    return repr(value)
+    if value is None or isinstance(value, (bool, float, str)):
+        return value
+    return _text(repr, value)
+
+
+def _text(convert, value) -> str:
+    """str() or repr() of a value, or a short description when Python cannot print it."""
+    try:
+        return convert(value)
+    except Exception as exc:
+        return f"<{type(value).__name__} that cannot be printed: {type(exc).__name__}>"
 
 
 def _reject_constant(name: str):
@@ -146,7 +169,7 @@ def _verified_entries(path):
     for number, line in enumerate(lines, start=1):
         try:
             entry = json.loads(line, parse_constant=_reject_constant)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:  # RecursionError: nested deeper than the JSON parser goes
             raise ValueError(f"audit line {number} is not valid JSON: {exc}") from None
         if not isinstance(entry, dict):
             raise ValueError(f"audit line {number} is not a JSON object")
@@ -224,7 +247,7 @@ def _load_checkpoint(path: Path) -> dict:
         raise ValueError(f"audit checkpoint {path} does not exist") from None
     try:
         checkpoint = json.loads(text, parse_constant=_reject_constant)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise ValueError(f"audit checkpoint is not valid JSON: {exc}") from None
     if not isinstance(checkpoint, dict) or set(checkpoint) != _CHECKPOINT_FIELDS:
         raise ValueError(f"audit checkpoint must be one JSON object with exactly: {', '.join(sorted(_CHECKPOINT_FIELDS))}")

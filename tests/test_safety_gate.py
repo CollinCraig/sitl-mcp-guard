@@ -435,6 +435,12 @@ def test_something_that_is_not_a_policy_is_refused(policy):
     assert_policy_refused(policy)
 
 
+def test_a_policy_limit_too_large_for_a_float_is_reported_not_raised():
+    huge = replace(POLICY, max_radius_m=10**400)  # a real int: math.isfinite() raises OverflowError on it
+    assert "OverflowError" in policy_problem(huge)
+    assert_denied(evaluate(goto(), telemetry(), huge), "gate_error")
+
+
 @pytest.mark.parametrize("changes", [
     {"min_speed_mps": 5.0}, {"min_alt_m": 30.0}, {"min_alt_m": 10.0, "max_alt_m": 10.0}, {"min_alt_m": 0.001},
     {"min_battery_pct": 0.0},

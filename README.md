@@ -1,6 +1,6 @@
 # sitl-mcp-guard
 
-An MCP server for ArduPilot Copter SITL, built on `pymavlink`. A pure, 182-line Python bounds check (`safety_gate.py`) sits in front of the MAVLink adapter. An offline fake vehicle keeps the tests fast, and every gated call and its verdict go to a hash-chained JSONL log.
+An MCP server for ArduPilot Copter SITL, built on `pymavlink`. A pure, 184-line Python bounds check (`safety_gate.py`) sits in front of the MAVLink adapter. An offline fake vehicle keeps the tests fast, and every gated call and its verdict go to a hash-chained JSONL log.
 
 Running it against real SITL found a bug the fake vehicle could not show. Copter's `GUIDED` mode resets its speed limit on the first position target after takeoff, so a leg commanded at 3.0 m/s was measured at 5.54 m/s. The adapter now sends the speed after the target (3.08 m/s measured), and the failing run is kept in `evidence/`.
 
@@ -18,7 +18,7 @@ guard.py         1. read telemetry   2. ask the gate   3. write the audit record
    |             4. execute only decision.sanitized_cmd   5. write the outcome
    |             one call at a time (a lock covers all five steps)
    v
-safety_gate.py   evaluate(cmd, telemetry, policy) -> GateDecision      (pure, 182 lines)
+safety_gate.py   evaluate(cmd, telemetry, policy) -> GateDecision      (pure, 184 lines)
    v
 adapters/        fake_vehicle.py (offline, deterministic)  |  sitl_mavlink.py (pymavlink, loopback SITL only)
 ```
@@ -79,13 +79,15 @@ A gated tool answers `{"verdict": "ALLOW" | "DENY", "rule": ..., "reason": ...}`
 
 `audit.jsonl` is append-only, one JSON object per line. A `proposal` record holds the tool arguments as received, the verdict, the rule, the sanitized command and the telemetry snapshot the gate saw. A `leg` record holds the same for each grid leg. An `outcome` record holds the result, the telemetry afterwards and, for an abort, `abort_trigger_telemetry`.
 
+A record is always written, whatever the arguments were. A value that strict JSON cannot hold is stored as a short description: `NaN` and the infinities by name, an integer too long for Python to print (more than 4300 digits by default) as `<int of N bits>`, an object as its `repr`, and anything nested more than 64 levels deep as a marker at that depth.
+
 Each line stores the SHA-256 of the previous line, so an edited, removed or reordered line is found by the verifier:
 
 ```
 python -m sitl_mcp_guard.audit verify evidence/sitl-smoke-2026-12-04/audit.jsonl
 ```
 
-It prints the record count and the head hash, and exits non-zero on a broken chain, a line that is not a JSON object, a `seq` that is not an integer, a non-standard number such as `NaN`, or a file that does not end with a newline. The chain makes tampering evident. It does not prevent it. Someone who can rewrite the whole file can rebuild the chain. The final record has no successor, so a change to it, or the removal of complete records from the end, leaves a log that still verifies. Catching either needs something saved outside the log: the printed head hash kept somewhere else, or the signed checkpoint below.
+It prints the record count and the head hash, and exits non-zero on a broken chain, a line that is not a JSON object, a `seq` that is not an integer, a non-standard number such as `NaN`, a line nested deeper than the JSON parser reads, or a file that does not end with a newline. The chain makes tampering evident. It does not prevent it. Someone who can rewrite the whole file can rebuild the chain. The final record has no successor, so a change to it, or the removal of complete records from the end, leaves a log that still verifies. Catching either needs something saved outside the log: the printed head hash kept somewhere else, or the signed checkpoint below.
 
 ### Signed checkpoint (optional)
 
@@ -145,22 +147,25 @@ python -m sitl_mcp_guard.server --backend sitl --connect udpin:127.0.0.1:14550 -
 
 `--connect` accepts only `tcp:`, `tcpin:`, `udp:`, `udpin:` or `udpout:` on `127.0.0.1` or `localhost`. Serial ports and other hosts are refused at startup and again in the adapter.
 
-`--policy limits.json` replaces `SafetyPolicy` defaults. The file is checked strictly: unknown keys, `NaN`, `Infinity`, bools, strings and inconsistent limits stop the server with an error.
+`--policy limits.json` replaces `SafetyPolicy` defaults. The file is checked strictly: unknown keys, `NaN`, `Infinity`, bools, strings, an integer too large for a float and inconsistent limits stop the server with an error.
 
 ## Verification
 
 | Check | Result | How to run it |
 |---|---|---|
-| Unit tests for the gate | 383 passed | `python -m pytest tests/test_safety_gate.py` |
-| End-to-end MCP tests on the fake vehicle | 147 passed | `python -m pytest tests/test_mcp_offline.py` |
+| Unit tests for the gate | 384 passed | `python -m pytest tests/test_safety_gate.py` |
+| End-to-end MCP tests on the fake vehicle | 149 passed | `python -m pytest tests/test_mcp_offline.py` |
 | SITL adapter tests on a fake MAVLink link | 72 passed | `python -m pytest tests/test_sitl_mavlink_offline.py` |
 | Diagnostics and fault evidence replay | 74 passed | `python -m pytest tests/test_diagnostics.py tests/test_fault_scenarios.py` |
 | Signed audit checkpoint | 94 passed | `python -m pytest tests/test_audit_checkpoint.py` |
-| All tests | 770 passed | `python -m pytest` |
-| Mutation check | 80 of 80 mutants caught | `python scripts/mutation_check.py` (add `--all-tests` to run the whole suite against each mutant) |
+| Property tests (Hypothesis) for the gate, the audit chain, the checkpoint and the guard | 39 passed | `python -m pytest tests/test_properties.py` |
+| All tests | 812 passed | `python -m pytest` |
+| Mutation check | 81 of 81 mutants caught | `python scripts/mutation_check.py` (add `--all-tests` to run the whole suite against each mutant) |
 | Real ArduPilot SITL smoke test | PASS, 14 of 14 checks on commit `45c1055` (recorded runs below) | `bash scripts/run_sitl_smoke.sh OUT_DIR` |
 
 The mutation check weakens or removes one safety check at a time in a temporary copy of the gate (limit off, limit loosened, type check off, policy check skipped, catch-all turned into an allow, and so on) and requires the gate's unit tests to fail for each one.
+
+The property tests use [Hypothesis](https://hypothesis.readthedocs.io/) to generate the inputs. For the gate they compare `evaluate()` with a second, independent statement of the rules on generated commands, telemetry and policies and on arbitrary values (`NaN`, infinities, bools, subnormals, integers too large for a float). Every example also checks each limit on its edge and one float step outside it, and each wrong type in each place, so that none of this depends on which values happen to be drawn. They also check that the inputs are never changed and that an allowed command holds only known keys and finite floats. For the audit log they write random logs, then edit a field, flip a byte, remove, swap or repeat lines, cut the file at any byte, append bytes or change the checkpoint, and require the verifier to report it. The chain alone may miss only the two cases described under "Audit log" (a change to the last record, complete records removed from the end), and the signed checkpoint must catch both. The examples are fixed: a run repeats the same inputs every time, although the full suite and a single-file run each use their own set. `SITL_MCP_GUARD_FUZZ=50 python -m pytest tests/test_properties.py` runs 50 times as many, chosen at random.
 
 The SITL smoke test starts `arducopter` in a private network namespace and drives it through the MCP server over stdio: takeoff, a 2-point inspection, a 200 m goto that the geofence denies, a grid with a bad second waypoint that is denied as a whole, then RTL and landing. `ARDUPILOT_DIR` points at an ArduPilot checkout with a built SITL binary and `PYTHON` at an interpreter with this package's dependencies.
 
@@ -225,7 +230,7 @@ src/sitl_mcp_guard/audit.py              hash-chained JSONL log, its verifier, o
 src/sitl_mcp_guard/diagnostics.py        verified timeline of an audit, sitl-log-triage packet export
 src/sitl_mcp_guard/server.py             MCP tools, policy loading, the command line
 src/sitl_mcp_guard/adapters/             fake_vehicle.py, sitl_mavlink.py, loopback check
-tests/                                   gate, MCP end-to-end, adapter, checkpoint, diagnostics and flight replay tests
+tests/                                   gate, MCP end-to-end, adapter, checkpoint, diagnostics, flight replay and property tests
 scripts/mutation_check.py                mutation check
 scripts/sitl_smoke_test.py               smoke test on a running SITL
 scripts/run_sitl_smoke.sh                starts SITL in a private namespace, then the smoke test

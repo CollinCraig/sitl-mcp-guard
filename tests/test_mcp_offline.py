@@ -256,6 +256,20 @@ def test_nan_inside_a_waypoint_is_denied_and_the_audit_stays_strict_json(airborn
         json.loads(line, parse_constant=reject_constant)
 
 
+def test_an_integer_too_long_to_print_is_denied_and_the_denial_is_still_audited(airborne):
+    endless = 10**5000  # more digits than Python converts to text: json.dumps() refuses it
+    answer = airborne.call("propose_goto_ned", north_m=endless, east_m=0, alt_m=10)
+    assert (answer["verdict"], answer["rule"]) == ("DENY", "gate_error")
+    answer = airborne.call("propose_inspection_grid", waypoints=[{**waypoint(10, 0), "note": endless}])
+    assert answer["verdict"] == "ALLOW"  # an unknown key is dropped by the gate, whatever it holds
+    assert airborne.vehicle.calls == [("takeoff", 10.0), ("goto_ned", 10.0, 0.0, 10.0, 2.0)]
+    denied, allowed = airborne.records("proposal")[-2:]
+    described = f"<int of {endless.bit_length()} bits>"
+    assert (denied["verdict"], denied["proposal"]["north_m"]) == ("DENY", described)
+    assert (allowed["verdict"], allowed["proposal"]["waypoints"][0]["note"]) == ("ALLOW", described)
+    assert audit.verify(airborne.audit_path) == len(airborne.records())
+
+
 # ---- what the MCP layer refuses before the gate ----
 
 
@@ -613,6 +627,7 @@ def test_policy_file_overrides_the_defaults(tmp_path):
     ('{"max_radius_m": Infinity}', "Infinity"),
     ('{"max_alt_m": -Infinity}', "-Infinity"),
     ('{"max_radius_m": 1e999}', "finite"),
+    ('{"max_radius_m": 1' + "0" * 400 + "}", "int too large"),  # an integer no float can hold
     ('{"max_radius": 50}', "unknown keys: max_radius"),
     ('{"max_radius_m": 50, "disable_gate": true}', "unknown keys: disable_gate"),
     ('{"max_radius_m": true}', "finite number"),

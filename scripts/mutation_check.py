@@ -135,7 +135,9 @@ MUTANTS = [
     ("gate-crash-becomes-allow",
      'return GateDecision(False, "gate_error", f"{type(exc).__name__}: {exc}")',
      'return GateDecision(True, "ok", "ignored", cmd)'),
-    ("gate-crash-is-not-caught", "except Exception as exc:", "except ZeroDivisionError as exc:"),
+    ("gate-crash-is-not-caught", "except Exception as exc:  # a bug in the gate", "except ZeroDivisionError as exc:  # a bug in the gate"),
+    ("policy-check-crash-is-not-caught",
+     "except Exception as exc:  # the same catch-all as evaluate()", "except ZeroDivisionError as exc:  # the same catch-all"),
 ]
 
 
