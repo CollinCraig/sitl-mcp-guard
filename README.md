@@ -1,5 +1,7 @@
 # sitl-mcp-guard
 
+[![CI](https://github.com/CollinCraig/sitl-mcp-guard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CollinCraig/sitl-mcp-guard/actions/workflows/ci.yml)
+
 An MCP server that lets an AI agent fly a simulated ArduPilot copter, with a deterministic safety gate between the agent and the vehicle.
 
 The agent never sends a flight command. It sends a proposal. A small, pure Python function checks the proposal against explicit limits and the current telemetry, and only an approved, rebuilt command reaches the vehicle adapter. Every proposal and verdict is written to an audit log.
