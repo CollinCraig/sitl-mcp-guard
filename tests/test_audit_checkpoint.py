@@ -415,6 +415,29 @@ def test_writer_rejects_checkpoint_at_new_log_path(tmp_path):
     assert not path.exists()
 
 
+@pytest.mark.parametrize("late_alias", [False, True])
+def test_signing_refuses_hard_link_to_log(tmp_path, late_alias):
+    path = tmp_path / "audit.jsonl"
+    alias = tmp_path / "alias"
+    if late_alias:
+        log = audit.AuditLog(path, checkpoint_key=KEY, checkpoint_path=alias)
+        path.touch()
+    else:
+        write_log(path)
+    before = path.read_bytes()
+    try:
+        os.link(path, alias)
+    except (OSError, NotImplementedError):
+        pytest.skip("hard links unavailable")
+    with pytest.raises(ValueError):
+        if late_alias:
+            log.append({"event": "observation"})
+        else:
+            audit.write_checkpoint(path, KEY, alias)
+    assert alias.samefile(path)
+    assert path.read_bytes() == before
+
+
 def test_signing_preserves_log_at_checkpoint_path(tmp_path):
     path = tmp_path / "audit.jsonl"
     write_log(path)

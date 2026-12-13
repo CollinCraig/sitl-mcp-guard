@@ -126,6 +126,8 @@ class AuditLog:
             }
             line = json.dumps(entry, sort_keys=True, allow_nan=False)
             with open(self.path, "a", encoding="utf-8", newline="\n") as handle:
+                if self._count == 0 and self.checkpoint_path is not None:
+                    _checkpoint_target(self.path, self.checkpoint_path)
                 handle.write(line + "\n")
                 handle.flush()
                 os.fsync(handle.fileno())
