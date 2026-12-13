@@ -96,8 +96,8 @@ All four transcripts in `evidence/` were recorded on 2026-12-04 against ArduPilo
 
 | Transcript | Code under test | Result |
 |---|---|---|
-| [evidence/sitl-smoke-try1-speed-bug/](../evidence/sitl-smoke-try1-speed-bug/) | Initial prototype (before speed fix, committed in `55b029e`) | FAIL (11/12): 5.54 m/s peak on a 3.0 m/s leg |
-| [evidence/sitl-smoke-2026-12-04/](../evidence/sitl-smoke-2026-12-04/) | Initial prototype + speed ordering fix (committed in `55b029e`) | PASS (12/12): 3.08 m/s peak |
+| [evidence/sitl-smoke-try1-speed-bug/](../evidence/sitl-smoke-try1-speed-bug/) | Pre-fix prototype (before `55b029e`; transcript committed in `55b029e`) | FAIL (11/12): 5.54 m/s peak on a 3.0 m/s leg |
+| [evidence/sitl-smoke-2026-12-04/](../evidence/sitl-smoke-2026-12-04/) | Commit `55b029e` (with speed ordering fix) | PASS (12/12): 3.08 m/s peak |
 | [evidence/sitl-smoke-2026-12-04-review-fixes/](../evidence/sitl-smoke-2026-12-04-review-fixes/) | After round 1 review fixes (`9827f90`) | PASS (14/14): 3.1 m/s peak, both grid legs gated, RTL confirmed in flight |
 | [evidence/sitl-smoke-2026-12-04-final/](../evidence/sitl-smoke-2026-12-04-final/) | Commit `45c1055` (after round 2 review fixes) | PASS (14/14): 3.1 m/s peak, both grid legs gated, RTL confirmed in flight |
 
