@@ -1,9 +1,10 @@
 """Append-only JSONL audit log with a hash chain and an optional signed checkpoint.
 
-Each line stores the SHA-256 of the line before it, so an edited, removed or
-reordered line is detected by verify(). The chain makes changes evident. It does
-not stop someone who can rewrite the whole file, and by itself it cannot see that
-complete lines were cut off the end.
+Each line stores the SHA-256 of the line before it, so mid-file edits, removals
+or reorderings break the chain checked by verify(). The chain makes broken links
+evident, but it does not stop someone who can rewrite the whole file, and by
+itself it cannot detect an edit to the final record or complete lines cut off
+the end.
 
 The optional checkpoint closes that gap for a reader who holds a secret key. It is
 a small JSON file beside the log (PATH.checkpoint.json) with the record count, the

@@ -141,8 +141,12 @@ def load_policy(path) -> SafetyPolicy:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Safety-gated MCP server for ArduPilot SITL (stdio transport).")
-    parser.add_argument("--backend", choices=["fake", "sitl"], default="fake")
+    parser = argparse.ArgumentParser(
+        prog="python -m sitl_mcp_guard.server",
+        description="Safety-gated MCP server for ArduPilot SITL (stdio transport).",
+    )
+    parser.add_argument("--backend", choices=["fake", "sitl"], default="fake",
+                        help="vehicle backend: offline fake vehicle or loopback ArduPilot SITL (default: fake)")
     parser.add_argument("--connect", default="udpin:127.0.0.1:14550", help="loopback pymavlink URL of the SITL vehicle")
     parser.add_argument("--audit", default="audit.jsonl", help="audit log path (appended, never truncated)")
     parser.add_argument("--policy", help="JSON file with SafetyPolicy fields that replace the defaults")

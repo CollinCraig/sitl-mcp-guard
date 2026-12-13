@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Linux / WSL. Each case gets a new simulator, parameter store and loopback link.
-# PYTHON           interpreter with this package's dependencies (default ~/sitl-mcp-guard.venv/bin/python)
+# PYTHON           interpreter with this package's dependencies (default python3)
 # ARDUPILOT_DIR    ArduPilot checkout with a built Copter SITL binary (default ~/ardupilot)
 # CASE_TIMEOUT_S   wall-clock limit for one case (default 240). On expiry the runner and
 #                  its simulator are stopped and this script exits 124.

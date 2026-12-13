@@ -1,4 +1,4 @@
-"""Run one isolated Copter 4.7.2 flight. Use run_sitl_fault_scenarios.sh on WSL."""
+"""Run one isolated Copter 4.7.2 flight. Use run_sitl_fault_scenarios.sh on Linux or WSL."""
 
 import argparse
 import json

@@ -1,4 +1,4 @@
-"""Render a verified guard audit and optionally export a sitl-log-triage input packet.
+"""Render a verified guard audit and optionally export a sparse telemetry JSON prompt packet.
 
 With --key-file or --key-env the signed checkpoint beside the audit is verified as well,
 against the same file snapshot that is rendered.
@@ -119,11 +119,15 @@ def triage_packet(rows, head, started):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("audit", type=Path)
-    parser.add_argument("--triage-json", type=Path, metavar="NEW_PACKET")
+    parser = argparse.ArgumentParser(
+        prog="python -m sitl_mcp_guard.diagnostics",
+        description=__doc__,
+    )
+    parser.add_argument("audit", type=Path, help="audit log (JSONL) to verify and render")
+    parser.add_argument("--triage-json", type=Path, metavar="NEW_PACKET",
+                        help="write a sparse telemetry JSON prompt packet to a new file (refuses to overwrite)")
     parser.add_argument("--checkpoint", type=Path, metavar="PATH",
-                        help="signed checkpoint file (default: AUDIT.checkpoint.json), checked when a key is given")
+                        help="signed checkpoint file (default: AUDIT.checkpoint.json); requires --key-file or --key-env")
     audit.add_key_arguments(parser)
     args = parser.parse_args(argv)
     if args.checkpoint is not None and args.key_file is None and args.key_env is None:
