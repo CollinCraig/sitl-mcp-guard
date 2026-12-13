@@ -588,6 +588,41 @@ def test_guard_sends_no_rtl_over_a_takeover_seen_while_position_is_missing(flyin
     assert outcome["telemetry"]["age_s"] is None and "abort_recheck_telemetry" not in outcome
 
 
+@pytest.mark.parametrize("armed,rule", [(True, "flight_mode"), (False, "armed_state")])
+@pytest.mark.parametrize("move", ["takeoff", "goto_ned"])
+def test_preflight_heartbeat_survives_missing_position_and_lost_followup(
+    vehicle, link, tmp_path, monkeypatch, armed, rule, move
+):
+    guard, records = guarded(vehicle, tmp_path)
+    if move == "goto_ned":
+        vehicle.takeoff(10.0)
+    link.sent.clear()
+    read = vehicle.telemetry
+    calls = 0
+
+    def telemetry():
+        nonlocal calls
+        calls += 1
+        if calls > 2:
+            raise TimeoutError("link lost")
+        if calls == 2:
+            link.armed = armed
+            link.custom_mode = MODES["LOITER"]
+            link.omit.add("GLOBAL_POSITION_INT")
+        return read()
+
+    monkeypatch.setattr(vehicle, "telemetry", telemetry)
+    cmd = GOTO if move == "goto_ned" else {"type": "takeoff", "alt_m": 10.0}
+    answer = guard.propose("propose_" + move, cmd)
+    assert answer["abort_rule"] == rule
+    assert answer["outcome"].startswith("aborted, no RTL sent")
+    assert link.custom_mode == MODES["LOITER"] and link.armed is armed
+    assert TAKEOFF not in link.commands()
+    if move == "goto_ned":
+        assert link.sent == []
+    assert records()[-1]["abort_trigger_telemetry"]["mode"] == "LOITER"
+
+
 def test_guard_sends_no_rtl_over_a_takeover_seen_before_sending_when_the_next_read_fails(flying, link, tmp_path):
     guard, records = guarded(flying, tmp_path)
     read, reads = flying.telemetry, []

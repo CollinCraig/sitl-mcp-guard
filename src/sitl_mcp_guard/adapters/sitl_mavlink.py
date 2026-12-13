@@ -104,11 +104,20 @@ class SitlMavlinkVehicle:
         if problem is None and not math.hypot(state["north_m"], state["east_m"]) <= self.policy.max_radius_m:
             problem = "geofence: vehicle is outside the fence"
         if problem is not None:
+            self._check_observed_state(state, f"takeoff stopped after arming, no climb commanded: {problem}")
             self._disarm_quietly()
             raise RuntimeError(f"takeoff stopped after arming, no climb commanded: {problem}")
         self._command(mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, alt_m)
         climbed = lambda: self._guided_position("takeoff")[2] >= alt_m - self.ARRIVE_M  # noqa: E731
         self._wait_for(f"climb to {alt_m} m", climbed, 30 + 4 * alt_m)
+
+    @staticmethod
+    def _check_observed_state(state: dict, reason: str) -> None:
+        if state.get("armed") is False:
+            raise VehicleDisarmed(reason, state)
+        mode = state.get("mode")
+        if state.get("armed") is True and isinstance(mode, str) and mode != "GUIDED":
+            raise FlightModeChanged(reason, state)
 
     def goto_ned(self, north_m: float, east_m: float, alt_m: float, speed_mps: float) -> None:
         # Last look before transmitting: the same gate, on telemetry read right now. It covers the
@@ -119,10 +128,8 @@ class SitlMavlinkVehicle:
         if not check.allowed:
             # A takeover or a disarm seen here is reported with the snapshot that showed it. The guard
             # then leaves the vehicle alone even when its own follow-up read fails.
-            if check.rule == "flight_mode" and state.get("armed") is True:
-                raise FlightModeChanged(f"vehicle left GUIDED before goto_ned ({check.reason})", state)
-            if check.rule == "armed_state" and state.get("armed") is False:
-                raise VehicleDisarmed(f"vehicle disarmed before goto_ned ({check.reason})", state)
+            change = "disarmed" if state.get("armed") is False else "left GUIDED"
+            self._check_observed_state(state, f"vehicle {change} before goto_ned ({check.reason})")
             raise RuntimeError(f"goto stopped before sending, nothing transmitted: {check.rule}: {check.reason}")
         target = (north_m, east_m, alt_m)
         distance = math.dist((state["north_m"], state["east_m"], state["alt_m"]), target)
