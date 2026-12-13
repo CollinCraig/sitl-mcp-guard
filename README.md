@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/CollinCraig/sitl-mcp-guard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CollinCraig/sitl-mcp-guard/actions/workflows/ci.yml)
 
-An MCP server for ArduPilot Copter SITL built on `pymavlink`. An agent never sends raw MAVLink commands: it sends proposals to a pure Python safety gate ([safety_gate.py](src/sitl_mcp_guard/safety_gate.py)) that checks limits and telemetry before transmission, vets multi-waypoint grids upfront, returns structured `verdict`/`rule`/`reason` feedback, and writes every decision to a hash-chained JSONL audit log.
+An MCP server for ArduPilot Copter SITL built on `pymavlink`. An agent never sends raw MAVLink commands: it sends proposals to a guard ([guard.py](src/sitl_mcp_guard/guard.py)) backed by a pure Python safety gate ([safety_gate.py](src/sitl_mcp_guard/safety_gate.py)). The gate checks limits and telemetry before transmission and vets multi-waypoint grids upfront; the guard writes every decision to a hash-chained JSONL audit log and returns structured `verdict`/`rule`/`reason` feedback.
 
 Running the server against live Copter SITL caught an adapter bug the offline fake vehicle could not show. The gate allowed a 3.0 m/s leg, yet Copter peaked at 5.54 m/s horizontal ground speed (above the 5.0 m/s policy cap) because sending `MAV_CMD_DO_CHANGE_SPEED` before the first position target after takeoff was not preserved in `GUIDED` mode. Moving the speed command after `SET_POSITION_TARGET_GLOBAL_INT` brought peak ground speed to 3.08 m/s (smoke test pass threshold: `<= 1.2x` commanded speed). The failing transcript is kept in `evidence/`.
 
@@ -151,7 +151,7 @@ Design points:
 Tool semantics:
 
 - **Abort metadata:** An aborted grid reports `legs_flown`, and aborts report `abort_rule` (the denying gate rule for a grid leg, `flight_mode` or `armed_state` for an observed takeover/disarm, or `adapter_error`; the older recorded fault case A transcript predates `abort_rule`). Trigger telemetry and post-abort telemetry are saved to the audit log.
-- **Strict argument types:** Top-level numeric parameters (`alt_m`, `north_m`, `east_m`, `speed_mps`) require JSON numbers (`StrictInt | StrictFloat`). Booleans and strings such as `"12"` are rejected at the MCP schema layer (returning an MCP error and logging a `DENY` with `rejected_before_gate`). Bad numeric values inside a waypoint dict are denied by the gate as `non_finite` (non-object waypoints as `malformed_command`).
+- **Strict argument types:** Top-level numeric parameters (`alt_m`, `north_m`, `east_m`, `speed_mps`) require JSON numbers (`StrictInt | StrictFloat`), and `waypoints` must be a list of JSON objects (`list[dict]`). Booleans, strings such as `"12"`, and non-object waypoints are rejected at the MCP schema layer (returning an MCP error and logging a `DENY` with `rejected_before_gate`). Bad numeric values inside a waypoint dict reach the gate and return a normal `DENY` with `non_finite` (calling `evaluate()` directly with a non-object waypoint denies as `malformed_command`).
 - **`trigger_rtl` returns on mode confirmation:** It returns `"outcome": "rtl_mode_confirmed"` as soon as the vehicle reports `RTL`, without waiting for landing. On SITL, poll `get_telemetry()` until `armed` is `false`. On `FakeVehicle`, call `FakeVehicle.complete_rtl()` in Python to simulate landing.
 - **Serialized guard calls:** One lock covers `get_telemetry()`, every gated call (including all legs of a grid), and schema-rejection logging; `get_safety_policy()` reads the static policy without taking the lock. Calls cannot preempt an in-flight move, including `trigger_rtl`.
 
@@ -163,8 +163,8 @@ Every proposal, grid leg, and outcome is appended to `audit.jsonl` with a per-li
 # Verify an unsigned hash chain
 python -m sitl_mcp_guard.audit verify evidence/sitl-smoke-2026-12-04/audit.jsonl
 
-# Generate a signing key outside the log directory and run a keyed server on a fresh log
-python -c "import secrets; open('../guard.key', 'w', encoding='utf-8').write(secrets.token_hex(32) + '\n')"
+# Generate a signing key outside the log directory (exclusive create; fails if ../guard.key exists)
+python -c "import os, secrets; fd = os.open('../guard.key', os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600); os.write(fd, (secrets.token_hex(32) + '\n').encode()); os.close(fd)"
 python -m sitl_mcp_guard.server --backend fake --audit signed-audit.jsonl --checkpoint-key-file ../guard.key
 python -m sitl_mcp_guard.audit verify signed-audit.jsonl --key-file ../guard.key
 
