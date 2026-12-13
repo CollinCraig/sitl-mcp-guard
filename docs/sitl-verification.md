@@ -39,7 +39,7 @@ python scripts/mutation_check.py --all-tests
 - **Audit and checkpoint tampering:** writes random logs, then edits fields, flips single bytes, removes/swaps/repeats lines, truncates at any byte, appends trailing bytes, or alters checkpoint fields. The chain alone may miss only edits to the last record or removal of complete records from the end; the signed checkpoint must catch both.
 - **Guard invariant:** checks across generated call sequences that the vehicle only receives commands the gate allowed and every proposal is logged.
 
-Default runs are repeatable (`derandomize=True`, no Hypothesis example database, no deadline). Note that running the full suite and running `tests/test_properties.py` alone each use their own deterministic example sequence.
+Default runs are repeatable (`derandomize=True`, no Hypothesis example database, no deadline).
 
 To search wider with random examples, multiply the example budgets via `SITL_MCP_GUARD_FUZZ`:
 
@@ -88,7 +88,7 @@ Environment variables for `run_sitl_smoke.sh`:
 | `SITL_SPEEDUP` | `1` | Simulator clock speedup factor |
 | `SMOKE_TIMEOUT_S` | `900` | Wall-clock timeout in seconds for the smoke test |
 
-Exit codes: `0` pass, `1` check failed, `2` usage/namespace error, `3` SITL binary not found (skipped).
+Exit codes: `0` pass, `1` check failed, `2` usage error, existing `audit.jsonl` in `OUT_DIR`, or explicit namespace interface check failure (more than `lo` present), `3` SITL binary not found (skipped), `124` timeout (`SMOKE_TIMEOUT_S` expired). Errors from `unshare` itself propagate its exit code.
 
 ### Recorded smoke runs (2026-12-04)
 

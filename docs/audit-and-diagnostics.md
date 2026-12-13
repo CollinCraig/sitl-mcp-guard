@@ -98,7 +98,7 @@ python -m sitl_mcp_guard.audit checkpoint old-audit.jsonl --key-file /path/to/gu
 python -m sitl_mcp_guard.diagnostics audit.jsonl --key-env GUARD_AUDIT_KEY
 ```
 
-Use `--checkpoint PATH` on `audit verify`, `audit checkpoint`, and `diagnostics` (or `--checkpoint-path PATH` on `server`) to store the checkpoint somewhere other than `<audit_path>.checkpoint.json`. Passing a custom checkpoint path without a key flag is a CLI error.
+Use `--checkpoint PATH` on `audit verify`, `audit checkpoint`, and `diagnostics` (or `--checkpoint-path PATH` on `server`) to store the checkpoint somewhere other than `<audit_path>.checkpoint.json`. Passing a custom checkpoint path without a key flag is a CLI error. Checkpoint output paths that resolve to the audit log (or, for `audit checkpoint`, to `--key-file`) are refused so signing cannot overwrite an input file.
 
 Without a key, no checkpoint is read or written, the JSONL output is unchanged, and `audit verify PATH` checks only the hash chain. The recorded transcripts in `evidence/` are unsigned.
 

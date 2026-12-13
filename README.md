@@ -80,7 +80,7 @@ server.py        six MCP tools, strict JSON number types, no flight logic
    v
 guard.py         1. read telemetry   2. ask the gate   3. write the audit record
    |             4. execute only decision.sanitized_cmd   5. write the outcome
-   |             one call at a time (one lock covers all five steps)
+   |             one guard call at a time (a lock covers telemetry and gated calls)
    v
 safety_gate.py   evaluate(cmd, telemetry, policy) -> GateDecision      (pure, 184 lines)
    v
@@ -138,7 +138,7 @@ Tool semantics:
 - **Abort metadata:** An aborted grid reports `legs_flown`, and every abort reports `abort_rule` (the denying gate rule for a grid leg, `flight_mode` or `armed_state` for an observed takeover/disarm, or `adapter_error`). Trigger telemetry and post-abort telemetry are saved to the audit log.
 - **Strict argument types:** Top-level numeric parameters (`alt_m`, `north_m`, `east_m`, `speed_mps`) require JSON numbers (`StrictInt | StrictFloat`). Booleans and strings such as `"12"` are rejected at the MCP schema layer (returning an MCP error and logging a `DENY` with `rejected_before_gate`). Waypoint objects inside `waypoints` are validated by the gate and return a normal `DENY` with `non_finite`.
 - **`trigger_rtl` returns on mode confirmation:** It returns `"outcome": "rtl_mode_confirmed"` as soon as the vehicle reports `RTL`, without waiting for landing. On SITL, poll `get_telemetry()` until `armed` is `false`. On `FakeVehicle`, call `FakeVehicle.complete_rtl()` in Python to simulate landing.
-- **Serialized calls:** One lock covers an entire tool call (including every leg of a grid). Calls cannot preempt an in-flight move, including `trigger_rtl`.
+- **Serialized guard calls:** One lock covers `get_telemetry()`, every gated call (including all legs of a grid), and schema-rejection logging; `get_safety_policy()` reads the static policy without taking the lock. Calls cannot preempt an in-flight move, including `trigger_rtl`.
 
 ## Audit log and diagnostics
 
@@ -209,7 +209,7 @@ See [docs/sitl-verification.md](docs/sitl-verification.md) for Linux/WSL runner 
 - The geofence is a cylinder around home using a flat-earth local conversion (suitable at tens of metres, not long range).
 - Speed limits apply to commanded speed (`MAV_CMD_DO_CHANGE_SPEED`); the autopilot holds actual ground speed.
 - Telemetry `age_s` is measured from local packet receipt time, not a vehicle timestamp. It checks link liveness, not internal vehicle or simulator latency.
-- Calls are serialized and cannot be preempted while in progress, not even by `trigger_rtl`. Maximum wait is one full grid: up to 20 legs at up to 120 s each.
+- Guard calls (`get_telemetry()` and gated tools) are serialized behind one lock and cannot preempt an in-flight move, not even `trigger_rtl` (`get_safety_policy()` bypasses the lock). A grid holds the lock across all legs (up to `max_waypoints`, default 20, with up to 120 s per move wait), plus telemetry reads, abort handling, and any queued calls ahead of it.
 - A very slow leg that cannot finish within the 120 s move timeout is aborted even though the gate allowed it (for example 40 m at 0.1 m/s).
 - Battery, EKF, GPS, and telemetry freshness are re-checked between legs, not mid-leg. During a move, the adapter watches `HEARTBEAT` only for disarm or mode change.
 - One vehicle, one client, no authentication. Stdio trusts whoever spawned the server.
