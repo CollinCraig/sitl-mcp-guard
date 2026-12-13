@@ -1,0 +1,12 @@
+{
+  "max_radius_m": 25.0,
+  "min_alt_m": 2.0,
+  "max_alt_m": 15.0,
+  "min_speed_mps": 0.5,
+  "max_speed_mps": 3.0,
+  "max_step_m": 20.0,
+  "max_waypoints": 10,
+  "min_battery_pct": 30.0,
+  "min_gps_fix": 3,
+  "max_telemetry_age_s": 2.0
+}
