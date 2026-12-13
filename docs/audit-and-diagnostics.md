@@ -1,6 +1,6 @@
 # Audit log, signed checkpoint, and diagnostics
 
-`sitl-mcp-guard` writes an append-only JSONL audit log (`audit.jsonl` by default) for every gated tool call, grid leg, and outcome. You can verify the hash chain standalone, add an optional HMAC-SHA256 signed checkpoint to catch tail truncation, render a readable timeline, or export a telemetry packet for `sitl-log-triage`.
+`sitl-mcp-guard` writes an append-only JSONL audit log (`audit.jsonl` by default) for every gated tool call, grid leg, and outcome. You can verify the hash chain standalone, add an optional HMAC-SHA256 signed checkpoint to catch tail truncation, render a readable timeline, or export a sparse telemetry JSON prompt packet.
 
 ## Audit log format
 
@@ -31,7 +31,7 @@ Every record is passed through `_plain()` before `json.dumps()` so a hostile or 
 - `NaN`, `inf`, and `-inf` are stored by their Python `repr` string.
 - Integers with more digits than Python converts to text (more than 4300 digits by default) are stored as `<int of N bits>`.
 - Non-JSON objects are stored via `repr()`, or `<TypeName that cannot be printed: ExcType>` if `repr()` raises.
-- Nesting deeper than 64 levels (including self-referential structures) is cut off at depth 64 with `<nested deeper than 64 levels>`.
+- Circular references are abbreviated, and nesting deeper than 64 levels is cut off at depth 64 (`<nested deeper than 64 levels>`).
 
 ## Hash chain verification
 
@@ -72,7 +72,8 @@ When started with a secret key, `AuditLog` maintains a JSON sidecar file beside 
 ### Signature format and atomic writes
 
 - `tail_sha256` is the SHA-256 of the last line in the log (the same value `verify` prints as the head hash).
-- `hmac_sha256` is lowercase hex HMAC-SHA256 using the secret key over the UTF-8 bytes of:
+- `ts` is the UTC ISO-8601 millisecond timestamp recorded when the checkpoint was signed (not the last audit record's `ts`).
+- `hmac_sha256` is lowercase hex HMAC-SHA256 using the secret key over the UTF-8 bytes of the four fields joined with LF (`\n`), with no trailing newline:
   ```text
   sitl-mcp-guard:audit-checkpoint:v1
   {record_count}
@@ -85,17 +86,17 @@ When started with a secret key, `AuditLog` maintains a JSON sidecar file beside 
 ### Commands
 
 ```bash
-# Run the server with signed checkpoints enabled
-python -m sitl_mcp_guard.server --backend fake --audit audit.jsonl --checkpoint-key-file /path/to/guard.key
+# Run the server with signed checkpoints enabled on a fresh log
+python -m sitl_mcp_guard.server --backend fake --audit signed-audit.jsonl --checkpoint-key-file /path/to/guard.key
 
 # Verify both the hash chain and the signed checkpoint
-python -m sitl_mcp_guard.audit verify audit.jsonl --key-file /path/to/guard.key
+python -m sitl_mcp_guard.audit verify signed-audit.jsonl --key-file /path/to/guard.key
 
-# Sign the current state of an intact existing log (refuses a broken chain)
+# Sign the current state of an intact existing unsigned log (refuses a broken chain)
 python -m sitl_mcp_guard.audit checkpoint old-audit.jsonl --key-file /path/to/guard.key
 
 # Verify with a key from an environment variable and render the timeline
-python -m sitl_mcp_guard.diagnostics audit.jsonl --key-env GUARD_AUDIT_KEY
+python -m sitl_mcp_guard.diagnostics signed-audit.jsonl --key-env GUARD_AUDIT_KEY
 ```
 
 Use `--checkpoint PATH` on `audit verify`, `audit checkpoint`, and `diagnostics` (or `--checkpoint-path PATH` on `server`) to store the checkpoint somewhere other than `<audit_path>.checkpoint.json`. Passing a custom checkpoint path without a key flag is a CLI error. Checkpoint output paths that resolve to the audit log (or, for `audit checkpoint`, to `--key-file`) are refused so signing cannot overwrite an input file.
@@ -131,7 +132,7 @@ If the server crashed after writing a JSONL record and before replacing the chec
 - **Rollback to an older signed pair:** someone who saved an earlier `(audit.jsonl, checkpoint.json)` pair can restore both together, and the pair will verify. Only the signed `ts` field inside the checkpoint then shows an earlier timestamp than expected.
 - **Checkpoint deletion:** someone without the key can delete the checkpoint file. Keyed verification will fail (showing the checkpoint is missing), though it cannot show what records were removed.
 
-## Diagnostics timeline and `sitl-log-triage` export
+## Diagnostics timeline and telemetry prompt export
 
 `python -m sitl_mcp_guard.diagnostics` verifies the hash chain (and the signed checkpoint when a key is given) on a single snapshot of the file before printing a timeline:
 
@@ -144,16 +145,16 @@ Timeline details:
 - Each telemetry snapshot prints only the fields that changed since the previous snapshot from the same source. Guard records and `observation` records (which come from a second MAVLink link with its own `age_s` and `max_goto_ground_speed_mps`) are diffed separately so link-specific fields do not show false changes.
 - Grid legs are printed with both 1-based and 0-based indices, such as `leg 2 (waypoint 1)`, matching the 0-based `waypoint N` wording in abort reasons.
 
-### Exporting a `sitl-log-triage` packet
+### Exporting a telemetry prompt packet (`--triage-json`)
 
 ```bash
-python -m sitl_mcp_guard.diagnostics evidence/sitl-fault-scenarios-2026-12-04/C/audit.jsonl --triage-json /tmp/gps-packet.json
+python -m sitl_mcp_guard.diagnostics evidence/sitl-fault-scenarios-2026-12-04/C/audit.jsonl --triage-json gps-packet.json
 ```
 
-`--triage-json NEW_PACKET` creates a new file (refusing to overwrite an existing file) formatted for `sitl-log-triage`, a separate repository that scores model diagnoses of ArduPilot flight logs:
+`--triage-json NEW_PACKET` creates a new file (refusing to overwrite an existing file) containing a sparse telemetry prompt packet modeled on the input shape of a separate, unlinked `sitl-log-triage` experiment. No external consumer schema or version is pinned in this repository; tests verify local packet construction only.
 
 - Fields: `prompt`, `input_sha256`, `preprocess_s`, `bin_sha256` (`null`, because samples come from the audit log rather than a DataFlash `.bin` log), and `audit_head_sha256`.
 - Prompt channels: `boot_ms`, `north_m`, `east_m`, `alt_m`, `battery_pct`, `voltage_v`, `gps_fix`, `ekf_ok`, `armed`, `mode`. Scenario labels, gate verdicts, and outcomes are excluded so the packet does not leak the answer.
 - Only complete snapshots with an integer `boot_ms`, non-null `age_s`, and `battery_pct`, `gps_fix`, and `ekf_ok` present are exported. Partial six-field takeover snapshots (such as record 11 in fault case B) are skipped so they do not appear as simultaneous sensor dropouts.
-- If `boot_ms` steps backward by more than 5000 ms (5 s), export fails because the log contains more than one boot or simulator run. (Small backward steps of a few hundred ms between the guard and observer links are allowed.) A restart whose new boot time happens to exceed the previous one is not detected, so keep one flight per log when exporting.
+- If a sample's `boot_ms` is more than 5000 ms (5 s) behind the highest `boot_ms` seen so far, export fails because the log contains more than one boot or simulator run. (Small offsets of a few hundred ms between the guard and observer links are allowed.) A restart whose new boot time happens to exceed the previous high-water mark is not detected, so keep one flight per log when exporting.
 - Samples come from decision points and recorded observations only; they cannot establish an exact onset between samples.

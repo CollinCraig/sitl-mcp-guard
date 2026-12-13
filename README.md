@@ -2,9 +2,9 @@
 
 [![CI](https://github.com/CollinCraig/sitl-mcp-guard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CollinCraig/sitl-mcp-guard/actions/workflows/ci.yml)
 
-An MCP server for ArduPilot Copter SITL built on `pymavlink`. A pure, 184-line Python bounds check ([safety_gate.py](src/sitl_mcp_guard/safety_gate.py)) sits between the MCP tools and the MAVLink adapter. An offline fake vehicle keeps tests fast, and every gated call and verdict is written to a hash-chained JSONL audit log (with an optional HMAC-SHA256 signed checkpoint).
+An MCP server for ArduPilot Copter SITL built on `pymavlink`. An agent never sends raw MAVLink commands: it sends proposals to a pure Python safety gate ([safety_gate.py](src/sitl_mcp_guard/safety_gate.py)) that checks limits and telemetry before transmission, vets multi-waypoint grids upfront, returns structured `verdict`/`rule`/`reason` feedback, and writes every decision to a hash-chained JSONL audit log.
 
-Running the server against real Copter SITL exposed an adapter bug the fake vehicle could not show: Copter's `GUIDED` mode resets its speed limit when the first position target arrives after takeoff, so a leg commanded at 3.0 m/s ran at 5.54 m/s. The adapter now sends `MAV_CMD_DO_CHANGE_SPEED` after the target (3.08 m/s measured), and the failing transcript is kept in `evidence/`.
+Running the server against live Copter SITL caught an adapter bug the offline fake vehicle could not show. The gate allowed a 3.0 m/s leg, yet Copter peaked at 5.54 m/s horizontal ground speed (above the 5.0 m/s policy cap) because sending `MAV_CMD_DO_CHANGE_SPEED` before the first position target after takeoff was not preserved in `GUIDED` mode. Moving the speed command after `SET_POSITION_TARGET_GLOBAL_INT` brought peak ground speed to 3.08 m/s (smoke test pass threshold: `<= 1.2x` commanded speed). The failing transcript is kept in `evidence/`.
 
 **Scope:** ArduPilot Copter SITL (the simulator) and an offline fake vehicle only. Nothing here has flown on physical hardware, and this server does not replace the autopilot's own failsafes or geofence. It is a prototype.
 
@@ -32,11 +32,16 @@ Install extras:
 - `pip install -e ".[sitl]"` adds `pymavlink` for ArduPilot SITL.
 - `pip install -e ".[dev]"` adds `pytest`, `hypothesis`, and `pymavlink`.
 
-Run the offline checks and start the stdio MCP server against the fake vehicle:
+Run the offline checks:
 
 ```bash
 python -m pytest
 python scripts/mutation_check.py
+```
+
+Start the MCP server against the offline fake vehicle (it speaks MCP over stdio and waits on stdin for an MCP client rather than printing an interactive prompt):
+
+```bash
 python -m sitl_mcp_guard.server --backend fake
 ```
 
@@ -44,7 +49,16 @@ You can also invoke the installed entry point `sitl-mcp-guard` in place of `pyth
 
 ### Connecting to ArduPilot Copter SITL
 
-Start ArduPilot Copter SITL with MAVLink routed to a loopback port, then run:
+Launch Copter SITL with MAVLink routed to loopback (the same launch arguments used by `scripts/run_sitl_smoke.sh`):
+
+```bash
+~/ardupilot/build/sitl/bin/arducopter --model + --sysid 1 \
+  --home -35.363261,149.165230,584,353 \
+  --defaults ~/ardupilot/Tools/autotest/default_params/copter.parm \
+  --serial0 udpclient:127.0.0.1:14550
+```
+
+Then connect the MCP server to that loopback port:
 
 ```bash
 python -m sitl_mcp_guard.server --backend sitl --connect udpin:127.0.0.1:14550 --audit audit.jsonl
@@ -52,7 +66,7 @@ python -m sitl_mcp_guard.server --backend sitl --connect udpin:127.0.0.1:14550 -
 
 - `--connect` accepts only `tcp:`, `tcpin:`, `udp:`, `udpin:`, or `udpout:` on `127.0.0.1` or `localhost` (ports 1 to 65535). Serial ports and non-loopback hosts are refused at startup and again in the adapter.
 - `--policy examples/policy-tight.json` overrides `SafetyPolicy` defaults from a JSON object (see [examples/policy-tight.json](examples/policy-tight.json)). Unknown keys, `NaN`, `Infinity`, bools, strings, integers too large for a float, or contradictory bounds stop the server at startup.
-- `--checkpoint-key-file PATH` or `--checkpoint-key-env ENV_VAR` enables the optional signed audit checkpoint (`--checkpoint-path PATH` overrides the default `<audit>.checkpoint.json`).
+- `--checkpoint-key-file PATH` or `--checkpoint-key-env ENV_VAR` enables the optional HMAC-SHA256 signed audit checkpoint (`--checkpoint-path PATH` overrides `<audit>.checkpoint.json`).
 
 ### Example tool calls
 
@@ -105,22 +119,23 @@ Positions are metres from home: `north_m`, `east_m`, and `alt_m` (height above h
 | `ekf_unhealthy` | `ekf_ok` is anything other than `true` | |
 | `gps_fix` | `gps_fix` is not an integer in `[min_gps_fix, 8]` (3D fix through MAVLink PPP) | 3 |
 | `telemetry_missing` | telemetry is absent, or a required field is missing, non-finite, or wrong type | |
-| `telemetry_stale` | oldest telemetry reading is negative or older than `max_telemetry_age_s` | 2 s |
+| `telemetry_stale` | telemetry `age_s` is negative or exceeds `max_telemetry_age_s` | 2 s |
 | `non_finite` | a command number is `NaN`, infinite, `None`, a string, or a bool | |
-| `empty_mission`, `mission_too_long` | `waypoints` is not a list, is empty, or has more than `max_waypoints` entries | 20 |
+| `empty_mission` | `waypoints` is not a list or is empty | |
+| `mission_too_long` | `waypoints` has more than `max_waypoints` entries | 20 |
 | `malformed_command` | command or waypoint is not a JSON object, or command `type` is unknown | |
 | `invalid_policy` | `SafetyPolicy` has non-finite, wrong-typed, non-positive, or contradictory limits | |
-| `gate_error` | `evaluate()` raised an unexpected exception (a bug never becomes an allow) | |
+| `gate_error` | `evaluate()` raised an exception, including `OverflowError` on an integer too large for a float (a bug or conversion error never becomes an allow) | |
 | `rejected_before_gate` | MCP schema validation refused arguments before the tool ran (audited as `DENY`) | |
 
 Design points:
 
-- **Fail closed.** `evaluate()` has one line that constructs an allow. Every other path, including an unexpected exception or bad policy, returns a denial.
+- **Fail closed.** `evaluate()` has one return line that constructs an allow (including `rtl`, which bypasses policy and health checks in `_check()` before returning through it). Every other path, including an exception or bad policy, returns a denial.
 - **Pure.** No I/O, no clock, no mutable state. Same inputs give the same decision.
 - **Sanitized output.** The gate rebuilds an allowed command with only known keys and finite floats. The adapter executes `decision.sanitized_cmd`, never the raw request dict.
 - **Whole mission first, then each leg.** `propose_inspection_grid` checks every waypoint before flying. Before each leg, the guard reads fresh telemetry and re-gates the leg from the vehicle's measured position so a short arrival (up to 0.5 m) cannot stretch the next leg past `max_step_m`, and a health or mode change stops the grid.
-- **Aborts do not fight a failsafe or pilot.** On abort, the guard commands RTL only if the vehicle is armed and still in `GUIDED`, or if its state is unknown. If the vehicle is disarmed or already in another mode (`LOITER`, `LAND`, `RTL`, `BRAKE`, etc.), the guard sends no RTL. When `sitl_mavlink.py` directly observes a mode takeover or disarm (before transmitting or from a `HEARTBEAT` during a move), that observation decides even if `GLOBAL_POSITION_INT` stopped arriving or the next telemetry read fails.
-- **RTL is always allowed.** `trigger_rtl` passes the gate with any telemetry (including none) and any policy.
+- **Observed takeovers suppress automatic RTL.** On abort, if the adapter directly observed a mode takeover or disarm (before transmitting or in a mid-move `HEARTBEAT`), or if between-leg telemetry reports a takeover or disarm even when position is missing, the guard sends no RTL. If telemetry is stale or missing and a follow-up read still leaves state unknown, or if the vehicle is armed and still in `GUIDED`, the guard commands RTL.
+- **RTL is always allowed.** `trigger_rtl` passes the gate with any telemetry (including none) and any policy, though it still waits behind the guard lock and cannot preempt an in-flight move or active grid (up to `max_waypoints`, default 20, at up to 120 s per move wait, roughly 40 minutes of move waits alone).
 
 ## MCP tools
 
@@ -135,32 +150,37 @@ Design points:
 
 Tool semantics:
 
-- **Abort metadata:** An aborted grid reports `legs_flown`, and every abort reports `abort_rule` (the denying gate rule for a grid leg, `flight_mode` or `armed_state` for an observed takeover/disarm, or `adapter_error`). Trigger telemetry and post-abort telemetry are saved to the audit log.
-- **Strict argument types:** Top-level numeric parameters (`alt_m`, `north_m`, `east_m`, `speed_mps`) require JSON numbers (`StrictInt | StrictFloat`). Booleans and strings such as `"12"` are rejected at the MCP schema layer (returning an MCP error and logging a `DENY` with `rejected_before_gate`). Waypoint objects inside `waypoints` are validated by the gate and return a normal `DENY` with `non_finite`.
+- **Abort metadata:** An aborted grid reports `legs_flown`, and aborts report `abort_rule` (the denying gate rule for a grid leg, `flight_mode` or `armed_state` for an observed takeover/disarm, or `adapter_error`; the older recorded fault case A transcript predates `abort_rule`). Trigger telemetry and post-abort telemetry are saved to the audit log.
+- **Strict argument types:** Top-level numeric parameters (`alt_m`, `north_m`, `east_m`, `speed_mps`) require JSON numbers (`StrictInt | StrictFloat`). Booleans and strings such as `"12"` are rejected at the MCP schema layer (returning an MCP error and logging a `DENY` with `rejected_before_gate`). Bad numeric values inside a waypoint dict are denied by the gate as `non_finite` (non-object waypoints as `malformed_command`).
 - **`trigger_rtl` returns on mode confirmation:** It returns `"outcome": "rtl_mode_confirmed"` as soon as the vehicle reports `RTL`, without waiting for landing. On SITL, poll `get_telemetry()` until `armed` is `false`. On `FakeVehicle`, call `FakeVehicle.complete_rtl()` in Python to simulate landing.
 - **Serialized guard calls:** One lock covers `get_telemetry()`, every gated call (including all legs of a grid), and schema-rejection logging; `get_safety_policy()` reads the static policy without taking the lock. Calls cannot preempt an in-flight move, including `trigger_rtl`.
 
 ## Audit log and diagnostics
 
-Every proposal, grid leg, and outcome is appended to `audit.jsonl` with a per-line SHA-256 hash chain (`seq`, `ts`, `prev_sha256`). Values that strict JSON cannot hold (`NaN`, infinities, >4300-digit ints, nesting past 64 levels) are serialized as short descriptions so denials are always logged.
+Every proposal, grid leg, and outcome is appended to `audit.jsonl` with a per-line SHA-256 hash chain (`seq`, `ts`, `prev_sha256`). Values that strict JSON cannot hold (`NaN`, infinities, >4300-digit ints) are stored as short descriptions, circular references are abbreviated, and nesting past 64 levels is cut off so denials are always logged.
 
 ```bash
-# Verify the hash chain
+# Verify an unsigned hash chain
 python -m sitl_mcp_guard.audit verify evidence/sitl-smoke-2026-12-04/audit.jsonl
 
-# Run with an optional HMAC-SHA256 signed checkpoint (catches tail truncation and rewrites)
-python -m sitl_mcp_guard.server --backend fake --audit audit.jsonl --checkpoint-key-file guard.key
-python -m sitl_mcp_guard.audit verify audit.jsonl --key-file guard.key
-python -m sitl_mcp_guard.audit checkpoint old-audit.jsonl --key-file guard.key
+# Generate a signing key outside the log directory and run a keyed server on a fresh log
+python -c "import secrets; open('../guard.key', 'w', encoding='utf-8').write(secrets.token_hex(32) + '\n')"
+python -m sitl_mcp_guard.server --backend fake --audit signed-audit.jsonl --checkpoint-key-file ../guard.key
+python -m sitl_mcp_guard.audit verify signed-audit.jsonl --key-file ../guard.key
 
-# Render a verified timeline or export a sitl-log-triage input packet
+# Or sign an existing intact unsigned log before reopening it with a key
+python -m sitl_mcp_guard.audit checkpoint audit.jsonl --key-file ../guard.key
+
+# Render a verified timeline, or export a sparse telemetry JSON prompt packet (refuses to overwrite)
 python -m sitl_mcp_guard.diagnostics evidence/sitl-fault-scenarios-2026-12-04/B/audit.jsonl
-python -m sitl_mcp_guard.diagnostics evidence/sitl-fault-scenarios-2026-12-04/C/audit.jsonl --triage-json /tmp/gps-packet.json
+python -m sitl_mcp_guard.diagnostics evidence/sitl-fault-scenarios-2026-12-04/C/audit.jsonl --triage-json gps-packet.json
 ```
 
-See [docs/audit-and-diagnostics.md](docs/audit-and-diagnostics.md) for the full record schema, signed checkpoint format, key handling, crash recovery, threat model, and `sitl-log-triage` export rules.
+See [docs/audit-and-diagnostics.md](docs/audit-and-diagnostics.md) for the full record schema, signed checkpoint format, key handling, crash recovery, threat model, and telemetry prompt export details.
 
 ## Verification
+
+CI runs `python -m pytest -q` on Python 3.11 and 3.12 (`scripts/mutation_check.py` and live SITL wrappers are run locally).
 
 | Check | Scope | Command |
 |---|---|---|
@@ -171,27 +191,18 @@ See [docs/audit-and-diagnostics.md](docs/audit-and-diagnostics.md) for the full 
 | Signed audit checkpoint | HMAC signing, verification, key loading, crash recovery, tamper cases | `python -m pytest tests/test_audit_checkpoint.py` |
 | Property tests (Hypothesis) | Independent gate model, audit/checkpoint tampering, guard invariants (39 properties) | `python -m pytest tests/test_properties.py` |
 | Full offline test suite | All offline unit, adapter, replay, checkpoint, and property tests | `python -m pytest` |
-| Gate mutation check | 81 single-check mutants injected into `safety_gate.py` | `python scripts/mutation_check.py` (or `--all-tests`) |
+| Gate mutation check | 81 hand-written single-check mutants injected into `safety_gate.py` | `python scripts/mutation_check.py` (or `--all-tests`) |
 | Live ArduPilot SITL smoke test | Recorded PASS (14/14 checks on `45c1055`, Copter 4.7.2) | `bash scripts/run_sitl_smoke.sh OUT_DIR` |
-| Live ArduPilot SITL fault scenarios | Recorded PASS (cases A, B, C on `98c0e95`, Copter 4.7.2) | `bash scripts/run_sitl_fault_scenarios.sh OUT_DIR` |
+| Live ArduPilot SITL fault scenarios | Recorded PASS (cases A, B, C, Copter 4.7.2, 2026-12-04) | `bash scripts/run_sitl_fault_scenarios.sh OUT_DIR` |
 
-Highlights:
-
-- **Mutation testing:** `scripts/mutation_check.py` injects 81 single-check defects into a temporary copy of `safety_gate.py` and requires `pytest` to catch every one.
-- **Property testing:** `tests/test_properties.py` checks `evaluate()` against an independent rule model on boundary and arbitrary inputs, tests audit/checkpoint tamper detection, and checks guard execution invariants. Default runs are repeatable (`derandomize=True`); set `SITL_MCP_GUARD_FUZZ=50` for random high-volume fuzzing. Property testing found three edge cases (fixed in `921217c`, none of which commanded the vehicle): unserializable huge/deeply nested proposals, `RecursionError` on deeply nested audit/checkpoint JSON, and `OverflowError` in `policy_problem()` on huge integers.
+Property testing (`tests/test_properties.py`) found three edge cases before merge (none commanded the vehicle): unserializable oversized or deeply nested proposals, `RecursionError` on deeply nested audit/checkpoint JSON, and `OverflowError` in `policy_problem()` on integers too large for a float.
 
 ### Recorded live SITL runs (2026-12-04, ArduPilot 4.7.2 `fb773567`)
 
-Smoke runs (MCP over stdio in a private loopback network namespace):
+All recorded live SITL transcripts in `evidence/` were captured on 2026-12-04 and predate the subsequent observed-takeover hardening, signed checkpoint, and property-test changes. Those later changes are verified by the offline test suite and audit replay rather than a new live SITL flight.
 
-| Transcript | Code under test | Result |
-|---|---|---|
-| [evidence/sitl-smoke-try1-speed-bug/](evidence/sitl-smoke-try1-speed-bug/) | Initial version | FAIL (11/12): 5.54 m/s measured on a 3.0 m/s leg |
-| [evidence/sitl-smoke-2026-12-04/](evidence/sitl-smoke-2026-12-04/) | Initial version + speed fix | PASS (12/12): 3.08 m/s measured |
-| [evidence/sitl-smoke-2026-12-04-review-fixes/](evidence/sitl-smoke-2026-12-04-review-fixes/) | After round 1 review fixes | PASS (14/14): 3.1 m/s measured, both legs gated, RTL confirmed in flight |
-| [evidence/sitl-smoke-2026-12-04-final/](evidence/sitl-smoke-2026-12-04-final/) | Commit `45c1055` | PASS (14/14): 3.1 m/s measured, both legs gated, RTL confirmed in flight |
-
-Fault scenarios (recorded 2026-12-04 20:34 to 20:37 UTC in `98c0e95`, replayed unmodified by `tests/test_fault_scenarios.py`; durations are vehicle `boot_ms` time at `--speedup 2`):
+- **Smoke runs:** Four recorded transcripts track the initial failing speed run (5.54 m/s peak on a 3.0 m/s leg), the command-ordering fix (3.08 m/s), and the `45c1055` pass (14/14 checks, 3.1 m/s peak, both grid legs gated, RTL confirmed in flight). See [docs/sitl-verification.md](docs/sitl-verification.md) for all four transcripts.
+- **Fault scenarios** (recorded 2026-12-04 20:34 to 20:37 UTC, replayed unmodified by `tests/test_fault_scenarios.py`; durations are vehicle `boot_ms` time at `--speedup 2`):
 
 | Case | Fault injected | Observed response |
 |---|---|---|
@@ -199,7 +210,7 @@ Fault scenarios (recorded 2026-12-04 20:34 to 20:37 UTC in `98c0e95`, replayed u
 | [B. Pilot takeover](evidence/sitl-fault-scenarios-2026-12-04/B/) | Mid-leg 1, second link centered throttle and switched to `LOITER`. | Stopped with `flight_mode`; guard sent 0 further messages; 5 hold samples over 4.0 s stayed armed in `LOITER` at 9.991 to 9.997 m. |
 | [C. GPS loss](evidence/sitl-fault-scenarios-2026-12-04/C/) | Hovering at 10 m, `SIM_GPS1_ENABLE=0` dropped fix from 6 to 1 while EKF still reported healthy. | Next goto denied with `gps_fix`; guard sent 0 position targets. |
 
-See [docs/sitl-verification.md](docs/sitl-verification.md) for Linux/WSL runner prerequisites, environment variables, two-clock (`ts` vs `boot_ms`) notes, and full provenance.
+See [docs/sitl-verification.md](docs/sitl-verification.md) for Linux/WSL runner prerequisites, environment variables, two-clock (`ts` vs `boot_ms`) notes, property-test fuzzing, and full provenance.
 
 ## Limits
 
@@ -220,19 +231,19 @@ See [docs/sitl-verification.md](docs/sitl-verification.md) for Linux/WSL runner 
 src/sitl_mcp_guard/safety_gate.py        the gate (read this first)
 src/sitl_mcp_guard/guard.py              gate -> audit -> execute, per-leg checks, abort handling
 src/sitl_mcp_guard/audit.py              hash-chained JSONL log, verifier, optional HMAC-SHA256 checkpoint
-src/sitl_mcp_guard/diagnostics.py        verified audit timeline and sitl-log-triage packet export
+src/sitl_mcp_guard/diagnostics.py        verified audit timeline and telemetry prompt packet export
 src/sitl_mcp_guard/server.py             MCP tools, policy loading, CLI
 src/sitl_mcp_guard/adapters/             fake_vehicle.py, sitl_mavlink.py, loopback check
 docs/audit-and-diagnostics.md            audit schema, signed checkpoint spec, diagnostics reference
 docs/sitl-verification.md                offline/live SITL test guide, provenance, property test findings
 examples/policy-tight.json               example custom SafetyPolicy JSON file
 tests/                                   gate, MCP, adapter, checkpoint, diagnostics, replay, and property tests
-scripts/mutation_check.py                81-mutant safety gate check
+scripts/mutation_check.py                hand-written single-check mutant suite for safety_gate.py
 scripts/sitl_smoke_test.py               smoke test against a running SITL
 scripts/run_sitl_smoke.sh                starts SITL in a private network namespace, runs smoke test
 scripts/run_sitl_fault_scenarios.py      one fault flight (A, B, or C) on a fresh SITL + audit replay check
 scripts/run_sitl_fault_scenarios.sh      runs fault scenarios in isolated namespaces with per-case timeout
-evidence/                                recorded audit transcripts and summaries from real SITL runs
+evidence/                                recorded audit transcripts and summaries from live SITL runs
 ```
 
 ## License
