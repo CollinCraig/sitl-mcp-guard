@@ -160,6 +160,14 @@ def _check_flight(case, rows):
     sent = [r["message"] for r in tx]
     targets = [m for m in sent if m["mavpackettype"] == TARGET]
     if case == "C":
+        commands = [r["message"]["command"] for r in tx
+                    if proposals[0]["seq"] < r["seq"] < outcomes[0]["seq"]
+                    and r["message"]["mavpackettype"] == "COMMAND_LONG"]
+        # A refused arm can be retried before the simulator is ready.
+        require(outcomes[0]["seq"] < injected and len(commands) >= 3
+                and commands[0] == mavlink.MAV_CMD_DO_SET_MODE and commands[-1] == mavlink.MAV_CMD_NAV_TAKEOFF
+                and all(c == mavlink.MAV_CMD_COMPONENT_ARM_DISARM for c in commands[1:-1]),
+                "missing takeoff transmission evidence")
         denial = proposals[1]
         require(denial["tool"] == "propose_goto_ned" and denial["verdict"] == "DENY"
                 and denial["rule"] in ("gps_fix", "ekf_unhealthy"), "move was not denied for navigation health")

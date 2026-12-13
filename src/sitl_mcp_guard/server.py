@@ -18,7 +18,7 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import StrictFloat, StrictInt
 
 from sitl_mcp_guard.adapters import Vehicle, require_loopback_url
-from sitl_mcp_guard.audit import AuditLog, add_key_arguments, load_key
+from sitl_mcp_guard.audit import AuditLog, _checkpoint_target, add_key_arguments, load_key
 from sitl_mcp_guard.guard import Guard
 from sitl_mcp_guard.safety_gate import SafetyPolicy, policy_problem
 
@@ -154,6 +154,8 @@ def main() -> None:
 
     policy = load_policy(args.policy) if args.policy else SafetyPolicy()
     checkpoint_key = load_key(args)  # None: the audit log is written exactly as before, without a checkpoint
+    if checkpoint_key is not None:
+        _checkpoint_target(args.audit, args.checkpoint_path, args.key_file)
     if args.backend == "sitl":
         require_loopback_url(args.connect)  # checked before pymavlink is even imported
         from sitl_mcp_guard.adapters.sitl_mavlink import SitlMavlinkVehicle

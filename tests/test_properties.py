@@ -465,6 +465,7 @@ def test_unknown_keys_never_change_a_decision(world, data):
 
 
 @PURE
+@example((goto(0.0, 0.0, 10.0, 2.0), airborne(SafetyPolicy(), gps_fix=3.0), SafetyPolicy()))
 @given(worlds())
 def test_a_whole_number_decides_the_same_as_an_integer_or_as_a_float(world):
     def as_integers(value):
@@ -478,7 +479,10 @@ def test_a_whole_number_decides_the_same_as_an_integer_or_as_a_float(world):
     respelled = policy
     if type(policy) is SafetyPolicy:
         respelled = replace(policy, **{name: as_integers(getattr(policy, name)) for name in FLOAT_LIMITS})
-    assert summary(evaluate(as_integers(cmd), as_integers(state), respelled)) == summary(evaluate(cmd, state, policy))
+    numeric_state = state
+    if type(state) is dict:
+        numeric_state = {k: as_integers(v) if k in STATE_NUMBERS else v for k, v in state.items()}
+    assert summary(evaluate(as_integers(cmd), numeric_state, respelled)) == summary(evaluate(cmd, state, policy))
 
 
 BAD_NUMBERS = (*NOT_A_NUMBER, *TOO_BIG, DROP)  # DROP: the key is missing

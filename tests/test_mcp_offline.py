@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from mcp import Client
@@ -470,8 +471,25 @@ def test_an_observation_that_shows_no_takeover_and_no_disarm_goes_through_the_no
     airborne.vehicle.goto_ned = confused
     answer = airborne.call("propose_goto_ned", north_m=10, east_m=0, alt_m=10)
     assert answer["outcome"].startswith("aborted, RTL commanded (adapter error: FlightStateChanged")
+    assert answer["abort_rule"] == airborne.records("outcome")[-1]["abort_rule"] == "adapter_error"
     assert airborne.vehicle.calls[-1] == ("rtl",)
     assert airborne.records("outcome")[-1]["abort_recheck_telemetry"]["mode"] == "GUIDED"
+
+
+@pytest.mark.parametrize("armed,mode", [(True, "LOITER"), (False, "GUIDED")])
+@pytest.mark.parametrize("on_recheck", [False, True])
+def test_partial_heartbeat_between_legs_prevents_rtl(airborne, armed, mode, on_recheck):
+    vehicle = airborne.vehicle
+    partial = {**vehicle.telemetry(), "armed": armed, "mode": mode, "north_m": None, "age_s": None}
+    samples = iter([None, partial] if on_recheck else [partial])
+    after_first_leg(vehicle, lambda: setattr(vehicle, "telemetry", lambda: next(samples, None)))
+    answer = airborne.call("propose_inspection_grid", waypoints=[waypoint(20, 0), waypoint(20, 20)])
+    assert ("rtl",) not in vehicle.calls
+    assert answer["legs_flown"] == 1 and answer["abort_rule"] == "telemetry_missing"
+    assert answer["outcome"].startswith("aborted, no RTL sent")
+    outcome = airborne.records("outcome")[-1]
+    assert outcome["abort_recheck_telemetry" if on_recheck else "abort_trigger_telemetry"] == partial
+    assert outcome["telemetry"] is None
 
 
 def test_abort_commands_rtl_when_the_vehicle_state_is_unknown(airborne):
@@ -614,6 +632,11 @@ def test_a_custom_policy_is_reported_and_enforced(tmp_path):
     assert flight.call("propose_takeoff", alt_m=10)["rule"] == "altitude_bounds"
     assert flight.call("propose_takeoff", alt_m=8)["verdict"] == "ALLOW"
     assert flight.call("propose_goto_ned", north_m=16, east_m=0, alt_m=8)["rule"] == "geofence"
+
+
+def test_shipped_policy_loads():
+    policy = load_policy(Path(__file__).resolve().parents[1] / "examples/policy-tight.json")
+    assert (policy.max_radius_m, policy.max_speed_mps, policy.max_waypoints) == (25, 3, 10)
 
 
 def test_policy_file_overrides_the_defaults(tmp_path):

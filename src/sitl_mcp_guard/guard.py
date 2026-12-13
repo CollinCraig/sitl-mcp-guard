@@ -127,13 +127,11 @@ class Guard:
         The observation decides. A missing follow-up sample must never turn it into a new RTL
         command. An observation that shows neither state goes through the normal abort.
         """
-        seen = exc.telemetry if isinstance(exc.telemetry, dict) else {}
-        mode = seen.get("mode")
-        took_over = seen.get("armed") is True and isinstance(mode, str) and mode != "GUIDED"
-        if seen.get("armed") is False or took_over:
-            return self._outcome(tool, f"aborted, no RTL sent: {exc}", abort_rule=exc.rule,
+        rule = self._observed_rule(exc.telemetry)
+        if rule:
+            return self._outcome(tool, f"aborted, no RTL sent: {exc}", abort_rule=rule,
                                  abort_trigger_telemetry=exc.telemetry, **extra)
-        return self._abort(tool, f"adapter error: {type(exc).__name__}: {exc}", exc.rule, exc.telemetry, **extra)
+        return self._abort(tool, f"adapter error: {type(exc).__name__}: {exc}", "adapter_error", exc.telemetry, **extra)
 
     def _abort(self, tool: str, why: str, rule: str, trigger: dict | None, **extra) -> dict:
         """Stop the command and log the telemetry that triggered the stop.
@@ -148,11 +146,11 @@ class Guard:
         rule names what stopped the command: the gate rule that denied a leg, or adapter_error.
         Every abort outcome carries it as abort_rule.
         """
-        state = trigger if self._is_fresh(trigger) else None
+        state = trigger if self._usable_abort_state(trigger) else None
         if state is None:
             recheck = self._read_telemetry()
             extra["abort_recheck_telemetry"] = recheck
-            state = recheck if self._is_fresh(recheck) else {}
+            state = recheck if self._usable_abort_state(recheck) else {}
         mode = state.get("mode")
         if state.get("armed") is False:
             status = f"aborted, no RTL sent: vehicle is disarmed ({why})"
@@ -166,8 +164,24 @@ class Guard:
                 status = f"aborted, RTL command FAILED ({why}; RTL error: {type(exc).__name__}: {exc})"
         return self._outcome(tool, status, abort_rule=rule, abort_trigger_telemetry=trigger, **extra)
 
-    def _is_fresh(self, telemetry) -> bool:
-        age = telemetry.get("age_s") if isinstance(telemetry, dict) else None
+    @staticmethod
+    def _observed_rule(telemetry) -> str | None:
+        if not isinstance(telemetry, dict):
+            return None
+        armed, mode = telemetry.get("armed"), telemetry.get("mode")
+        if armed is False:
+            return "armed_state"
+        if armed is True and isinstance(mode, str) and mode != "GUIDED":
+            return "flight_mode"
+        return None
+
+    def _usable_abort_state(self, telemetry) -> bool:
+        if not isinstance(telemetry, dict):
+            return False
+        age = telemetry.get("age_s")
+        if age is None and "age_s" in telemetry:
+            # A missing position makes the aggregate age unknown even with a new heartbeat.
+            return self._observed_rule(telemetry) is not None
         is_number = isinstance(age, (int, float)) and not isinstance(age, bool)
         return is_number and 0 <= age <= self.policy.max_telemetry_age_s
 

@@ -177,6 +177,8 @@ def main() -> int:
             (work / "scripts").mkdir()
             shutil.copy(REPO / "scripts/run_sitl_fault_scenarios.py", work / "scripts")
             shutil.copytree(REPO / "evidence", work / "evidence")
+            (work / "examples").mkdir()
+            shutil.copy(REPO / "examples/policy-tight.json", work / "examples")
 
         baseline = run_tests(work, args.all_tests)
         if baseline.returncode != 0:

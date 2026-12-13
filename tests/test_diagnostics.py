@@ -197,6 +197,12 @@ def test_a_large_step_back_in_boot_time_is_another_boot_and_is_refused(step_back
             diagnostics.triage_packet(rows, "head", 0.0)
 
 
+def test_small_backward_steps_cannot_hide_a_restart():
+    rows = [{"seq": i, "telemetry": snapshot(ms)} for i, ms in enumerate([61000, 58000, 55999])]
+    with pytest.raises(ValueError, match="record 2: vehicle boot time steps back 5001 ms"):
+        diagnostics.triage_packet(rows, "head", 0.0)
+
+
 def test_a_restart_is_detected_through_a_partial_snapshot_too():
     restart = {"mode": "GUIDED", "armed": True, "north_m": 0.0, "east_m": 0.0, "alt_m": 0.0, "boot_ms": 1000}
     rows = [{"seq": 0, "event": "observation", "label": "x", "telemetry": snapshot(60000)},

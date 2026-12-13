@@ -135,6 +135,24 @@ def test_missing_evidence_is_a_value_error(case, missing):
         scenarios.check_flight(case, rows)
 
 
+@pytest.mark.parametrize("missing", [None, 176, 400, 22])
+def test_gps_replay_requires_takeoff_transmissions(missing):
+    rows, _ = flight("C")
+    rows = [r for r in rows if r["event"] != "guard_tx" or
+            (missing is not None and r["message"]["command"] != missing)]
+    with pytest.raises(ValueError, match="takeoff transmission"):
+        scenarios.check_flight("C", rows)
+
+
+def test_gps_replay_allows_arm_retries():
+    rows, _ = flight("C")
+    arm = next(r for r in rows if r.get("message", {}).get("command") == 400)
+    rows.insert(rows.index(arm), dict(arm))
+    for seq, row in enumerate(rows):
+        row["seq"] = seq
+    assert scenarios.check_flight("C", rows)["targets"] == 0
+
+
 def test_set_param_accepts_the_float32_echo_of_a_value(monkeypatch):
     class Link:
         target_system, target_component = 1, 1

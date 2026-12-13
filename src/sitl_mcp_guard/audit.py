@@ -49,7 +49,7 @@ _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _MAX_DEPTH = 64  # a record nested deeper than this is cut off there: see _plain()
 
 
-def _plain(value, depth: int = 0):
+def _plain(value, depth: int = 0, ancestors: frozenset[int] = frozenset()):
     """Make any value safe for strict JSON, so that a record can always be written.
 
     NaN and infinity are not valid JSON numbers and are stored as their repr. An integer with
@@ -61,10 +61,13 @@ def _plain(value, depth: int = 0):
         return f"<nested deeper than {_MAX_DEPTH} levels>"
     if isinstance(value, float) and not math.isfinite(value):
         return repr(value)
-    if isinstance(value, dict):
-        return {_text(str, key): _plain(item, depth + 1) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_plain(item, depth + 1) for item in value]
+    if isinstance(value, (dict, list, tuple)):
+        if id(value) in ancestors:
+            return "<cycle>"
+        ancestors = ancestors | {id(value)}
+        if isinstance(value, dict):
+            return {_text(str, key): _plain(item, depth + 1, ancestors) for key, item in value.items()}
+        return [_plain(item, depth + 1, ancestors) for item in value]
     if isinstance(value, int) and not isinstance(value, bool):
         try:
             str(value)

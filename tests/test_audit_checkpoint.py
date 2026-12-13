@@ -21,6 +21,8 @@ from mcp import Client
 
 from sitl_mcp_guard import audit, server
 from sitl_mcp_guard.adapters.fake_vehicle import FakeVehicle
+from sitl_mcp_guard.guard import Guard
+from sitl_mcp_guard.safety_gate import SafetyPolicy
 
 KEY = b"correct horse battery staple"
 EVIDENCE = Path(__file__).resolve().parents[1] / "evidence"
@@ -134,13 +136,54 @@ def test_tail_truncation_passes_the_chain_and_fails_the_checkpoint(signed):
         audit.verify_checkpoint(signed, KEY)
 
 
-def test_a_rewritten_log_with_a_rebuilt_chain_is_caught(signed, tmp_path):
+def test_a_rewritten_log_with_a_rebuilt_chain_is_caught(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit, "_now", lambda: "2026-12-04T00:00:00.000+00:00")
+    signed = tmp_path / "audit.jsonl"
+    write_log(signed, checkpoint_key=KEY)
     forged = tmp_path / "forged.jsonl"
-    write_log(forged)  # same number of records, a valid chain, different content
+    log = audit.AuditLog(forged)
+    for label in ("changed", "sample 1", "sample 2"):
+        log.append({"event": "observation", "label": label})
+    assert audit.scan(forged)[1] != audit.scan(signed)[1]
     signed.write_bytes(forged.read_bytes())
     assert audit.verify(signed) == 3
     with pytest.raises(ValueError, match="checkpoint mismatch: the last record differs"):
         audit.verify_checkpoint(signed, KEY)
+
+
+def test_branching_cycles_are_cut_without_losing_shared_values(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit, "_MAX_DEPTH", 8)
+    loop = []
+    loop.extend([loop, loop])
+    shared = {"value": [1, 2]}
+    path = tmp_path / "audit.jsonl"
+    audit.AuditLog(path, KEY).append({"loop": loop, "shared": [shared, shared]})
+    assert audit.verify_checkpoint(path, KEY)[0] == 1
+    record = audit.read(path)[0]
+    assert record["loop"] == ["<cycle>", "<cycle>"]
+    assert record["shared"] == [shared, shared]
+
+
+def test_failed_leg_checkpoint_prevents_dispatch(tmp_path, monkeypatch):
+    path = tmp_path / "audit.jsonl"
+    vehicle = FakeVehicle()
+    vehicle.takeoff(10)
+    guard = Guard(vehicle, SafetyPolicy(), audit.AuditLog(path, KEY))
+    replace = os.replace
+
+    def fail_leg(source, target):
+        if audit.read(path)[-1]["event"] == "leg":
+            raise PermissionError("checkpoint locked")
+        replace(source, target)
+
+    monkeypatch.setattr(audit.os, "replace", fail_leg)
+    cmd = {"type": "inspection_grid", "waypoints": [{"north_m": 5, "east_m": 0, "alt_m": 10}], "speed_mps": 2}
+    with pytest.raises(PermissionError, match="checkpoint locked"):
+        guard.propose("propose_inspection_grid", cmd)
+    assert vehicle.calls == [("takeoff", 10)]
+    assert audit.verify(path) == 2
+    with pytest.raises(ValueError, match="checkpoint mismatch"):
+        audit.verify_checkpoint(path, KEY)
 
 
 def test_a_record_appended_without_the_key_is_caught(signed):
@@ -587,6 +630,16 @@ def test_the_server_signs_its_audit_log_when_given_a_key(tmp_path):
     drop_last_record(path)
     with pytest.raises(ValueError, match="audit log truncated"):
         server.build_server(FakeVehicle(), None, path, checkpoint_key=KEY)  # the next start refuses the cut log
+
+
+def test_server_refuses_key_collision_before_backend_start(tmp_path, key_file, monkeypatch):
+    before = key_file.read_bytes()
+    monkeypatch.setattr(sys, "argv", ["sitl-mcp-guard", "--audit", str(tmp_path / "log"),
+                                     "--checkpoint-key-file", str(key_file), "--checkpoint-path", str(key_file)])
+    monkeypatch.setattr(server, "build_server", lambda *args: pytest.fail("unexpected server startup"))
+    with pytest.raises(ValueError, match="conflicts with an input file"):
+        server.main()
+    assert key_file.read_bytes() == before
 
 
 def test_the_server_command_line_passes_the_key_and_the_checkpoint_path(tmp_path, key_file, monkeypatch):

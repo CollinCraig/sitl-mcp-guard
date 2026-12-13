@@ -9,7 +9,7 @@ if (( $# < 1 || $# > 2 )); then
   echo "usage: run_sitl_fault_scenarios.sh NEW_OUT_DIR [A|B|C]" >&2
   exit 2
 fi
-PYTHON="${PYTHON:-$HOME/sitl-mcp-guard.venv/bin/python}"
+PYTHON="${PYTHON:-python3}"
 ARDUPILOT_DIR="${ARDUPILOT_DIR:-$HOME/ardupilot}"
 repo="$(cd "$(dirname "$0")/.." && pwd)"
 out="$(realpath -m -- "$1")"

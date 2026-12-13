@@ -99,7 +99,7 @@ def triage_packet(rows, head, started):
                     f"record {row['seq']}: vehicle boot time steps back {latest_boot_ms - boot_ms} ms. "
                     "The log holds more than one boot or simulator run: export one flight per packet"
                 )
-            latest_boot_ms = boot_ms
+            latest_boot_ms = boot_ms if latest_boot_ms is None else max(latest_boot_ms, boot_ms)
             # A partial snapshot would read as several channels dropping out between two
             # healthy samples. That dropout was never measured, so the snapshot is skipped.
             if state.get("age_s") is None or any(name not in state for name in CORE_CHANNELS):
