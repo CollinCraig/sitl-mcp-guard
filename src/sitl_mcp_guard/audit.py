@@ -110,7 +110,7 @@ class AuditLog:
         self._checkpoint_key = None if checkpoint_key is None else _key_bytes(checkpoint_key)
         self.checkpoint_path = None
         if self._checkpoint_key is not None:
-            self.checkpoint_path = default_checkpoint_path(self.path) if checkpoint_path is None else Path(checkpoint_path)
+            self.checkpoint_path = _checkpoint_target(self.path, checkpoint_path)
             self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
             if self._count or self.checkpoint_path.exists():
                 check_checkpoint(self._count, self._head, self._checkpoint_key, self.checkpoint_path)
@@ -191,6 +191,16 @@ def verify(path) -> int:
 
 def default_checkpoint_path(log_path) -> Path:
     return Path(f"{log_path}.checkpoint.json")
+
+
+def _checkpoint_target(log_path, checkpoint_path, key_file=None) -> Path:
+    target = default_checkpoint_path(log_path) if checkpoint_path is None else Path(checkpoint_path)
+    for source in (Path(log_path), key_file):
+        if source is None:
+            continue
+        if target.resolve() == source.resolve() or (target.exists() and source.exists() and target.samefile(source)):
+            raise ValueError("audit checkpoint path conflicts with an input file")
+    return target
 
 
 def _key_bytes(key) -> bytes:
@@ -287,7 +297,7 @@ def write_checkpoint(log_path, key, checkpoint_path=None) -> dict:
     """Sign the current state of an intact log. A broken chain raises ValueError and nothing is written."""
     key = _key_bytes(key)
     count, head = scan(log_path)
-    target = default_checkpoint_path(log_path) if checkpoint_path is None else Path(checkpoint_path)
+    target = _checkpoint_target(log_path, checkpoint_path)
     return _store_checkpoint(target, key, count, head)
 
 
@@ -346,8 +356,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         key = load_key(args)
         if args.command == "checkpoint":
-            written = write_checkpoint(args.path, key, args.checkpoint)
-            target = default_checkpoint_path(args.path) if args.checkpoint is None else args.checkpoint
+            target = _checkpoint_target(args.path, args.checkpoint, args.key_file)
+            written = write_checkpoint(args.path, key, target)
             print(f"OK: {args.path}: {written['record_count']} records, head {written['tail_sha256']} "
                   f"(checkpoint written to {target})")
         elif key is not None:

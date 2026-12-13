@@ -408,6 +408,38 @@ def key_file(tmp_path) -> Path:
     return path
 
 
+def test_writer_rejects_checkpoint_at_new_log_path(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    with pytest.raises(ValueError):
+        audit.AuditLog(path, checkpoint_key=KEY, checkpoint_path=path)
+    assert not path.exists()
+
+
+def test_signing_preserves_log_at_checkpoint_path(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    write_log(path)
+    before = path.read_bytes()
+    with pytest.raises(ValueError):
+        audit.write_checkpoint(path, KEY, path)
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("collision", ["log", "key", "default_key"])
+def test_cli_checkpoint_preserves_inputs(tmp_path, key_file, collision):
+    path = tmp_path / "audit.jsonl"
+    write_log(path)
+    if collision == "default_key":
+        key_file = audit.default_checkpoint_path(path)
+        key_file.write_bytes(KEY)
+    args = ["checkpoint", path, "--key-file", key_file]
+    if collision != "default_key":
+        args.extend(["--checkpoint", path if collision == "log" else key_file])
+    before = path.read_bytes(), key_file.read_bytes()
+    result = audit.main(args)
+    assert (path.read_bytes(), key_file.read_bytes()) == before
+    assert result == 1
+
+
 def test_cli_checkpoint_then_verify(tmp_path, key_file, capsys):
     path = tmp_path / "audit.jsonl"
     write_log(path)
