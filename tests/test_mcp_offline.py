@@ -12,12 +12,13 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 import pytest
 from mcp import Client
 
 from sitl_mcp_guard import audit, server
-from sitl_mcp_guard.adapters import require_loopback_url
+from sitl_mcp_guard.adapters import FlightModeChanged, FlightStateChanged, VehicleDisarmed, require_loopback_url
 from sitl_mcp_guard.adapters.fake_vehicle import FakeVehicle
 from sitl_mcp_guard.guard import Guard
 from sitl_mcp_guard.safety_gate import SafetyPolicy
@@ -256,6 +257,20 @@ def test_nan_inside_a_waypoint_is_denied_and_the_audit_stays_strict_json(airborn
         json.loads(line, parse_constant=reject_constant)
 
 
+def test_an_integer_too_long_to_print_is_denied_and_the_denial_is_still_audited(airborne):
+    endless = 10**5000  # more digits than Python converts to text: json.dumps() refuses it
+    answer = airborne.call("propose_goto_ned", north_m=endless, east_m=0, alt_m=10)
+    assert (answer["verdict"], answer["rule"]) == ("DENY", "gate_error")
+    answer = airborne.call("propose_inspection_grid", waypoints=[{**waypoint(10, 0), "note": endless}])
+    assert answer["verdict"] == "ALLOW"  # an unknown key is dropped by the gate, whatever it holds
+    assert airborne.vehicle.calls == [("takeoff", 10.0), ("goto_ned", 10.0, 0.0, 10.0, 2.0)]
+    denied, allowed = airborne.records("proposal")[-2:]
+    described = f"<int of {endless.bit_length()} bits>"
+    assert (denied["verdict"], denied["proposal"]["north_m"]) == ("DENY", described)
+    assert (allowed["verdict"], allowed["proposal"]["waypoints"][0]["note"]) == ("ALLOW", described)
+    assert audit.verify(airborne.audit_path) == len(airborne.records())
+
+
 # ---- what the MCP layer refuses before the gate ----
 
 
@@ -348,10 +363,10 @@ def test_ekf_failure_in_the_middle_of_a_grid_aborts_to_rtl(airborne):
     answer = airborne.call("propose_inspection_grid", waypoints=waypoints)
     assert answer["verdict"] == "ALLOW"  # the plan was valid when it was proposed
     assert answer["outcome"].startswith("aborted, RTL commanded (before waypoint 1: ekf_unhealthy")
-    assert answer["legs_flown"] == 1
+    assert (answer["legs_flown"], answer["abort_rule"]) == (1, "ekf_unhealthy")
     assert airborne.vehicle.calls == [("takeoff", 10.0), ("goto_ned", 20.0, 0.0, 10.0, 2.0), ("rtl",)]
     outcome = airborne.records("outcome")[-1]
-    assert outcome["status"] == answer["outcome"]
+    assert (outcome["status"], outcome["abort_rule"]) == (answer["outcome"], "ekf_unhealthy")
     trigger = outcome["abort_trigger_telemetry"]
     assert (trigger["ekf_ok"], trigger["mode"], trigger["north_m"]) == (False, "GUIDED", 20.0)
     assert outcome["telemetry"]["mode"] == "RTL"  # the state after the abort, next to the state that caused it
@@ -404,8 +419,77 @@ def test_abort_sends_no_rtl_to_a_disarmed_vehicle(airborne):
     after_first_leg(airborne.vehicle, lambda: setattr(airborne.vehicle, "armed", False))
     answer = airborne.call("propose_inspection_grid", waypoints=[waypoint(20, 0), waypoint(20, 20)])
     assert answer["outcome"].startswith("aborted, no RTL sent: vehicle is disarmed (before waypoint 1: armed_state")
+    assert answer["abort_rule"] == "armed_state"
     assert ("rtl",) not in airborne.vehicle.calls
     assert airborne.records("outcome")[-1]["abort_trigger_telemetry"]["armed"] is False
+
+
+@pytest.mark.parametrize("tool,arguments", [
+    ("propose_goto_ned", {"north_m": 10, "east_m": 0, "alt_m": 10}),
+    ("propose_inspection_grid", {"waypoints": [waypoint(10, 0)]}),
+])
+def test_observed_takeover_survives_loss_of_the_followup_sample(airborne, tool, arguments):
+    trigger = {"mode": "LOITER", "armed": True, "alt_m": 10.0}
+    def takeover(*args):
+        airborne.vehicle.inject_telemetry_loss()
+        raise FlightModeChanged("LOITER", trigger)
+
+    airborne.vehicle.goto_ned = takeover
+    rtl_calls = []
+    airborne.vehicle.rtl = lambda: rtl_calls.append(True)
+    answer = airborne.call(tool, **arguments)
+    assert answer["abort_rule"] == "flight_mode" and rtl_calls == []
+    assert airborne.records("outcome")[-1]["abort_trigger_telemetry"] == trigger
+
+
+@pytest.mark.parametrize("tool,arguments", [
+    ("propose_goto_ned", {"north_m": 10, "east_m": 0, "alt_m": 10}),
+    ("propose_inspection_grid", {"waypoints": [waypoint(10, 0)]}),
+])
+def test_observed_disarm_survives_loss_of_the_followup_sample(airborne, tool, arguments):
+    trigger = {"mode": "GUIDED", "armed": False, "alt_m": 0.2}
+    def disarm(*args):
+        airborne.vehicle.inject_telemetry_loss()
+        raise VehicleDisarmed("vehicle disarmed during goto_ned", trigger)
+
+    airborne.vehicle.goto_ned = disarm
+    rtl_calls = []
+    airborne.vehicle.rtl = lambda: rtl_calls.append(True)
+    answer = airborne.call(tool, **arguments)
+    assert answer["outcome"] == "aborted, no RTL sent: vehicle disarmed during goto_ned"
+    assert answer["abort_rule"] == "armed_state" and rtl_calls == []
+    outcome = airborne.records("outcome")[-1]
+    assert outcome["abort_trigger_telemetry"] == trigger and outcome["telemetry"] is None
+
+
+@pytest.mark.parametrize("claimed", [{"mode": "GUIDED", "armed": True}, {"mode": None, "armed": True}, {}, None])
+def test_an_observation_that_shows_no_takeover_and_no_disarm_goes_through_the_normal_abort(airborne, claimed):
+    """Only what the telemetry shows keeps the guard from commanding RTL, not the exception type."""
+    def confused(*args):
+        raise FlightStateChanged("adapter claims a state change", claimed)
+
+    airborne.vehicle.goto_ned = confused
+    answer = airborne.call("propose_goto_ned", north_m=10, east_m=0, alt_m=10)
+    assert answer["outcome"].startswith("aborted, RTL commanded (adapter error: FlightStateChanged")
+    assert answer["abort_rule"] == airborne.records("outcome")[-1]["abort_rule"] == "adapter_error"
+    assert airborne.vehicle.calls[-1] == ("rtl",)
+    assert airborne.records("outcome")[-1]["abort_recheck_telemetry"]["mode"] == "GUIDED"
+
+
+@pytest.mark.parametrize("armed,mode", [(True, "LOITER"), (False, "GUIDED")])
+@pytest.mark.parametrize("on_recheck", [False, True])
+def test_partial_heartbeat_between_legs_prevents_rtl(airborne, armed, mode, on_recheck):
+    vehicle = airborne.vehicle
+    partial = {**vehicle.telemetry(), "armed": armed, "mode": mode, "north_m": None, "age_s": None}
+    samples = iter([None, partial] if on_recheck else [partial])
+    after_first_leg(vehicle, lambda: setattr(vehicle, "telemetry", lambda: next(samples, None)))
+    answer = airborne.call("propose_inspection_grid", waypoints=[waypoint(20, 0), waypoint(20, 20)])
+    assert ("rtl",) not in vehicle.calls
+    assert answer["legs_flown"] == 1 and answer["abort_rule"] == "telemetry_missing"
+    assert answer["outcome"].startswith("aborted, no RTL sent")
+    outcome = airborne.records("outcome")[-1]
+    assert outcome["abort_recheck_telemetry" if on_recheck else "abort_trigger_telemetry"] == partial
+    assert outcome["telemetry"] is None
 
 
 def test_abort_commands_rtl_when_the_vehicle_state_is_unknown(airborne):
@@ -423,7 +507,8 @@ def test_a_stale_trigger_is_rechecked_and_a_fresh_land_mode_is_respected(airborn
     answer = airborne.call("propose_inspection_grid", waypoints=[waypoint(20, 0), waypoint(20, 20)])
     assert answer["outcome"].startswith("aborted, no RTL sent: vehicle is already in LAND mode (before waypoint 1: telemetry_stale")
     assert ("rtl",) not in airborne.vehicle.calls
-    assert set(answer) == {"verdict", "rule", "reason", "outcome", "legs_flown"}
+    assert set(answer) == {"verdict", "rule", "reason", "outcome", "legs_flown", "abort_rule"}
+    assert answer["abort_rule"] == "telemetry_stale"  # the rule that stopped the grid, whatever the vehicle did next
     outcome = airborne.records("outcome")[-1]
     assert (outcome["abort_trigger_telemetry"]["age_s"], outcome["abort_trigger_telemetry"]["mode"]) == (30.0, "GUIDED")
     assert (outcome["abort_recheck_telemetry"]["age_s"], outcome["abort_recheck_telemetry"]["mode"]) == (0.0, "LAND")
@@ -459,6 +544,7 @@ def test_adapter_error_during_a_command_aborts_to_rtl(airborne):
     answer = airborne.call("propose_goto_ned", north_m=10, east_m=0, alt_m=10)
     assert answer["verdict"] == "ALLOW"
     assert answer["outcome"].startswith("aborted, RTL commanded (adapter error: TimeoutError")
+    assert answer["abort_rule"] == "adapter_error"
     assert airborne.vehicle.calls[-1] == ("rtl",)
     assert airborne.records("outcome")[-1]["abort_trigger_telemetry"]["mode"] == "GUIDED"
 
@@ -467,7 +553,7 @@ def test_adapter_error_inside_a_grid_reports_the_legs_already_flown(airborne):
     after_first_leg(airborne.vehicle, lambda: setattr(airborne.vehicle, "goto_ned", None))
     answer = airborne.call("propose_inspection_grid", waypoints=[waypoint(20, 0), waypoint(20, 20)])
     assert answer["outcome"].startswith("aborted, RTL commanded (adapter error at waypoint 1: TypeError")
-    assert answer["legs_flown"] == 1
+    assert (answer["legs_flown"], answer["abort_rule"]) == (1, "adapter_error")
 
 
 # ---- one call at a time ----
@@ -548,6 +634,11 @@ def test_a_custom_policy_is_reported_and_enforced(tmp_path):
     assert flight.call("propose_goto_ned", north_m=16, east_m=0, alt_m=8)["rule"] == "geofence"
 
 
+def test_shipped_policy_loads():
+    policy = load_policy(Path(__file__).resolve().parents[1] / "examples/policy-tight.json")
+    assert (policy.max_radius_m, policy.max_speed_mps, policy.max_waypoints) == (25, 3, 10)
+
+
 def test_policy_file_overrides_the_defaults(tmp_path):
     path = tmp_path / "policy.json"
     path.write_text('{"max_radius_m": 20, "max_speed_mps": 3.5, "max_waypoints": 5}', encoding="utf-8")
@@ -559,6 +650,7 @@ def test_policy_file_overrides_the_defaults(tmp_path):
     ('{"max_radius_m": Infinity}', "Infinity"),
     ('{"max_alt_m": -Infinity}', "-Infinity"),
     ('{"max_radius_m": 1e999}', "finite"),
+    ('{"max_radius_m": 1' + "0" * 400 + "}", "int too large"),  # an integer no float can hold
     ('{"max_radius": 50}', "unknown keys: max_radius"),
     ('{"max_radius_m": 50, "disable_gate": true}', "unknown keys: disable_gate"),
     ('{"max_radius_m": true}', "finite number"),

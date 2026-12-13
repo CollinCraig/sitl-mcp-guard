@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import threading
 
-from sitl_mcp_guard.adapters import Vehicle
+from sitl_mcp_guard.adapters import FlightStateChanged, Vehicle
 from sitl_mcp_guard.audit import AuditLog
 from sitl_mcp_guard.safety_gate import GateDecision, SafetyPolicy, evaluate
 
@@ -84,10 +84,13 @@ class Guard:
                 self.vehicle.takeoff(cmd["alt_m"])
             else:
                 self.vehicle.goto_ned(cmd["north_m"], cmd["east_m"], cmd["alt_m"], cmd["speed_mps"])
+        except FlightStateChanged as exc:
+            return self._observed_abort(tool, exc)
         except Exception as exc:
             if cmd["type"] == "rtl":
                 return self._outcome(tool, f"failed: RTL command error: {type(exc).__name__}: {exc}")
-            return self._abort(tool, f"adapter error: {type(exc).__name__}: {exc}", self._read_telemetry())
+            why = f"adapter error: {type(exc).__name__}: {exc}"
+            return self._abort(tool, why, "adapter_error", self._read_telemetry())
         return self._outcome(tool, "completed")
 
     def _fly_grid(self, tool: str, cmd: dict) -> dict:
@@ -103,19 +106,44 @@ class Guard:
             leg = evaluate({"type": "continue_mission"}, telemetry, self.policy)
             if leg.allowed:
                 leg = evaluate({"type": "goto_ned", **point, "speed_mps": cmd["speed_mps"]}, telemetry, self.policy)
-            self.audit.append({"event": "leg", "tool": tool, "index": index, **_verdict(leg), "telemetry": telemetry})
+            record = {"event": "leg", "tool": tool, "index": index, **_verdict(leg), "telemetry": telemetry}
+            recording_error = None
+            try:
+                self.audit.append(record)
+            except Exception as exc:
+                if leg.allowed:
+                    raise
+                recording_error = exc
             if not leg.allowed:
-                return self._abort(tool, f"before waypoint {index}: {leg.rule}: {leg.reason}", telemetry, legs_flown=flown)
+                why = f"before waypoint {index}: {leg.rule}: {leg.reason}"
+                return self._abort(tool, why, leg.rule, telemetry, recording_error=recording_error, legs_flown=flown)
             target = leg.sanitized_cmd
             try:
                 self.vehicle.goto_ned(target["north_m"], target["east_m"], target["alt_m"], target["speed_mps"])
+            except FlightStateChanged as exc:
+                return self._observed_abort(tool, exc, legs_flown=flown)
             except Exception as exc:
                 why = f"adapter error at waypoint {index}: {type(exc).__name__}: {exc}"
-                return self._abort(tool, why, self._read_telemetry(), legs_flown=flown)
+                return self._abort(tool, why, "adapter_error", self._read_telemetry(), legs_flown=flown)
             flown += 1
         return self._outcome(tool, "completed", legs_flown=flown)
 
-    def _abort(self, tool: str, why: str, trigger: dict | None, **extra) -> dict:
+    def _observed_abort(self, tool: str, exc: FlightStateChanged, **extra) -> dict:
+        """Stop after the adapter itself saw a takeover (armed, not in GUIDED) or a disarm.
+
+        The observation decides. A missing follow-up sample must never turn it into a new RTL
+        command. An observation that shows neither state goes through the normal abort.
+        """
+        rule = self._observed_rule(exc.telemetry)
+        if rule:
+            return self._outcome(tool, f"aborted, no RTL sent: {exc}", abort_rule=rule,
+                                 abort_trigger_telemetry=exc.telemetry, **extra)
+        return self._abort(tool, f"adapter error: {type(exc).__name__}: {exc}", "adapter_error", exc.telemetry, **extra)
+
+    def _abort(
+        self, tool: str, why: str, rule: str, trigger: dict | None, *,
+        recording_error: Exception | None = None, **extra,
+    ) -> dict:
         """Stop the command and log the telemetry that triggered the stop.
 
         RTL is commanded only when the vehicle is armed and still in GUIDED, or when its state
@@ -124,12 +152,15 @@ class Guard:
 
         That decision needs current telemetry. When the trigger is missing or stale, one new read
         is tried. If that is not fresh either, the state counts as unknown.
+
+        rule names what stopped the command: the gate rule that denied a leg, or adapter_error.
+        Every abort outcome carries it as abort_rule.
         """
-        state = trigger if self._is_fresh(trigger) else None
+        state = trigger if self._usable_abort_state(trigger) else None
         if state is None:
             recheck = self._read_telemetry()
             extra["abort_recheck_telemetry"] = recheck
-            state = recheck if self._is_fresh(recheck) else {}
+            state = recheck if self._usable_abort_state(recheck) else {}
         mode = state.get("mode")
         if state.get("armed") is False:
             status = f"aborted, no RTL sent: vehicle is disarmed ({why})"
@@ -141,10 +172,30 @@ class Guard:
                 status = f"aborted, RTL commanded ({why})"
             except Exception as exc:
                 status = f"aborted, RTL command FAILED ({why}; RTL error: {type(exc).__name__}: {exc})"
-        return self._outcome(tool, status, abort_trigger_telemetry=trigger, **extra)
+        if recording_error is not None:
+            if hasattr(recording_error, "add_note"):
+                recording_error.add_note(status)
+            raise recording_error
+        return self._outcome(tool, status, abort_rule=rule, abort_trigger_telemetry=trigger, **extra)
 
-    def _is_fresh(self, telemetry) -> bool:
-        age = telemetry.get("age_s") if isinstance(telemetry, dict) else None
+    @staticmethod
+    def _observed_rule(telemetry) -> str | None:
+        if not isinstance(telemetry, dict):
+            return None
+        armed, mode = telemetry.get("armed"), telemetry.get("mode")
+        if armed is False:
+            return "armed_state"
+        if armed is True and isinstance(mode, str) and mode != "GUIDED":
+            return "flight_mode"
+        return None
+
+    def _usable_abort_state(self, telemetry) -> bool:
+        if not isinstance(telemetry, dict):
+            return False
+        age = telemetry.get("age_s")
+        if age is None and "age_s" in telemetry:
+            # A missing position makes the aggregate age unknown even with a new heartbeat.
+            return self._observed_rule(telemetry) is not None
         is_number = isinstance(age, (int, float)) and not isinstance(age, bool)
         return is_number and 0 <= age <= self.policy.max_telemetry_age_s
 

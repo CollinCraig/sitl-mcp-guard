@@ -120,6 +120,8 @@ def policy_problem(policy) -> str | None:
         _check_policy(policy)
     except _Denied as denied:
         return denied.reason
+    except Exception as exc:  # the same catch-all as evaluate(): a policy the check cannot process is unusable
+        return f"{type(exc).__name__}: {exc}"
     return None
 
 

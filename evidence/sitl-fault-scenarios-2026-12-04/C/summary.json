@@ -1,0 +1,16 @@
+{
+  "result": "PASS",
+  "case": "C",
+  "firmware": "ArduPilot 4.7.2 (fb773567)",
+  "records": 10,
+  "head_sha256": "df6d3693be0c4c92e21f51a7e9cd43db04113f8d8af958830921fb67990e479d",
+  "measurements": {
+    "rule": "gps_fix",
+    "fix_before": 6,
+    "fix_after": 1,
+    "ekf_ok": true,
+    "age_s": 0.0,
+    "alt_m": 9.982,
+    "targets": 0
+  }
+}

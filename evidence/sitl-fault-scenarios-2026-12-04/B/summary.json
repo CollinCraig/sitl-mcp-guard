@@ -1,0 +1,20 @@
+{
+  "result": "PASS",
+  "case": "B",
+  "firmware": "ArduPilot 4.7.2 (fb773567)",
+  "records": 18,
+  "head_sha256": "78634b1f941db98131e6903fd5697acc74ebcf84308dbd23e0136061eb352489",
+  "measurements": {
+    "rule": "flight_mode",
+    "switch_north_m": 5.888766901634723,
+    "abort_alt_m": 9.991,
+    "legs_flown": 0,
+    "guard_transmissions_after_switch": 0,
+    "hold_samples": 5,
+    "hold_altitude_range_m": [
+      9.991,
+      9.997
+    ],
+    "hold_duration_s": 4.0
+  }
+}
