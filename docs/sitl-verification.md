@@ -98,12 +98,12 @@ All four transcripts in `evidence/` were recorded on 2026-12-04 against ArduPilo
 |---|---|---|
 | [evidence/sitl-smoke-try1-speed-bug/](../evidence/sitl-smoke-try1-speed-bug/) | Pre-fix prototype (before `55b029e`; transcript committed in `55b029e`) | FAIL (11/12): 5.54 m/s peak on a 3.0 m/s leg |
 | [evidence/sitl-smoke-2026-12-04/](../evidence/sitl-smoke-2026-12-04/) | Commit `55b029e` (with speed ordering fix) | PASS (12/12): 3.08 m/s peak |
-| [evidence/sitl-smoke-2026-12-04-review-fixes/](../evidence/sitl-smoke-2026-12-04-review-fixes/) | After round 1 review fixes (`9827f90`) | PASS (14/14): 3.1 m/s peak, both grid legs gated, RTL confirmed in flight |
-| [evidence/sitl-smoke-2026-12-04-final/](../evidence/sitl-smoke-2026-12-04-final/) | Commit `45c1055` (after round 2 review fixes) | PASS (14/14): 3.1 m/s peak, both grid legs gated, RTL confirmed in flight |
+| [evidence/sitl-smoke-2026-12-04-review-fixes/](../evidence/sitl-smoke-2026-12-04-review-fixes/) | Commit `9827f90` (per-leg gating and in-flight RTL confirmation) | PASS (14/14): 3.1 m/s peak, both grid legs gated, RTL confirmed in flight |
+| [evidence/sitl-smoke-2026-12-04-final/](../evidence/sitl-smoke-2026-12-04-final/) | Commit `45c1055` (pre-transmit gate check, post-arming fence check, wait-loop monitoring) | PASS (14/14): 3.1 m/s peak, both grid legs gated, RTL confirmed in flight |
 
 Notes on provenance:
 
-- The first run caught an adapter bug: sending `MAV_CMD_DO_CHANGE_SPEED` before the first position target after takeoff was not preserved in `GUIDED` mode, so Copter peaked at 5.54 m/s on a 3.0 m/s leg (above the 5.0 m/s policy cap). Moving `MAV_CMD_DO_CHANGE_SPEED` after `SET_POSITION_TARGET_GLOBAL_INT` brought peak ground speed to 3.08 m/s. The first two transcripts predate the review fixes, so their RTL outcome reads `completed` and they contain no `leg` records.
+- The first run caught an adapter bug: sending `MAV_CMD_DO_CHANGE_SPEED` before the first position target after takeoff was not preserved in `GUIDED` mode, so Copter peaked at 5.54 m/s on a 3.0 m/s leg (above the 5.0 m/s policy cap). Moving `MAV_CMD_DO_CHANGE_SPEED` after `SET_POSITION_TARGET_GLOBAL_INT` brought peak ground speed to 3.08 m/s. The first two transcripts predate per-leg gating and in-flight RTL confirmation, so their RTL outcome reads `completed` and they contain no `leg` records.
 - `sitl-smoke-2026-12-04-final` ran on commit `45c1055`, exercising the normal paths of the pre-transmit gate check, post-arming fence check, heartbeat monitoring in wait loops, and deadline guards. Mid-move mode takeover was later exercised on SITL in fault scenario B below; disarm during a move, vehicle outside the fence after arming, and a busy link that never drains are covered by `tests/test_sitl_mavlink_offline.py`. Subsequent observed-takeover hardening, signed checkpoint, and property-test changes have not had a fresh live SITL run and are verified by the offline test suite and audit replay.
 
 ## Live fault scenarios (A, B, C)
