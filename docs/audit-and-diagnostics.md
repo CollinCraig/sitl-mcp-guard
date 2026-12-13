@@ -57,14 +57,14 @@ Detecting either requires state stored outside the JSONL file: saving the printe
 
 ## Optional signed checkpoint
 
-When started with a secret key, `AuditLog` maintains a JSON sidecar file beside the log (default: `<audit_path>.checkpoint.json`):
+When started with a secret key, `AuditLog` maintains a JSON sidecar file beside the log (default: `<audit_path>.checkpoint.json`). Illustrative checkpoint example:
 
 ```json
 {
   "version": 1,
   "record_count": 17,
   "tail_sha256": "644f...b882",
-  "ts": "2026-12-04T20:35:37.981+00:00",
+  "ts": "2026-12-04T20:35:38.012+00:00",
   "hmac_sha256": "..."
 }
 ```
@@ -73,7 +73,7 @@ When started with a secret key, `AuditLog` maintains a JSON sidecar file beside 
 
 - `tail_sha256` is the SHA-256 of the last line in the log (the same value `verify` prints as the head hash).
 - `ts` is the UTC ISO-8601 millisecond timestamp recorded when the checkpoint was signed (not the last audit record's `ts`).
-- `hmac_sha256` is lowercase hex HMAC-SHA256 using the secret key over the UTF-8 bytes of the four fields joined with LF (`\n`), with no trailing newline:
+- `hmac_sha256` is lowercase hex HMAC-SHA256 using the secret key over the UTF-8 bytes of a domain label and three fields joined with LF (`\n`), with no trailing newline:
   ```text
   sitl-mcp-guard:audit-checkpoint:v1
   {record_count}
@@ -86,17 +86,17 @@ When started with a secret key, `AuditLog` maintains a JSON sidecar file beside 
 ### Commands
 
 ```bash
-# Run the server with signed checkpoints enabled on a fresh log
-python -m sitl_mcp_guard.server --backend fake --audit signed-audit.jsonl --checkpoint-key-file /path/to/guard.key
-
-# Verify both the hash chain and the signed checkpoint
-python -m sitl_mcp_guard.audit verify signed-audit.jsonl --key-file /path/to/guard.key
-
 # Sign the current state of an intact existing unsigned log (refuses a broken chain)
 python -m sitl_mcp_guard.audit checkpoint old-audit.jsonl --key-file /path/to/guard.key
 
+# Verify both the hash chain and the signed checkpoint
+python -m sitl_mcp_guard.audit verify old-audit.jsonl --key-file /path/to/guard.key
+
 # Verify with a key from an environment variable and render the timeline
-python -m sitl_mcp_guard.diagnostics signed-audit.jsonl --key-env GUARD_AUDIT_KEY
+python -m sitl_mcp_guard.diagnostics old-audit.jsonl --key-env GUARD_AUDIT_KEY
+
+# Run a keyed stdio MCP server in a separate session (creates the log and checkpoint on the first gated call)
+python -m sitl_mcp_guard.server --backend fake --audit signed-audit.jsonl --checkpoint-key-file /path/to/guard.key
 ```
 
 Use `--checkpoint PATH` on `audit verify`, `audit checkpoint`, and `diagnostics` (or `--checkpoint-path PATH` on `server`) to store the checkpoint somewhere other than `<audit_path>.checkpoint.json`. Passing a custom checkpoint path without a key flag is a CLI error. Checkpoint output paths that resolve to the audit log or key file (`--key-file` / `--checkpoint-key-file`) are refused so signing cannot overwrite an input file.
@@ -124,13 +124,15 @@ With a key, `verify` checks the hash chain first, then the checkpoint. It exits 
 
 If a keyed `AuditLog` opens a log that already has records (or already has a checkpoint file), it verifies the existing log against the checkpoint before appending. It refuses to start on a truncated, extended, rewritten, or uncheckpointed log so that appending cannot silently overwrite evidence of tampering.
 
-If the server crashed after writing a JSONL record and before replacing the checkpoint, inspect the log and re-sign its current intact state explicitly with `python -m sitl_mcp_guard.audit checkpoint PATH --key-file KEYFILE` before restarting.
+If recording a grid leg fails, an allowed leg is not dispatched and a denied leg still runs the normal abort policy while surfacing the persistence failure. A pre-write failure can leave the log and checkpoint matching; a crash or checkpoint replacement failure (for example a Windows file lock while a reader holds the sidecar open) after writing a JSONL record leaves the log ahead of its checkpoint so the next keyed startup is refused. Inspect the log and re-sign its current intact state explicitly with `python -m sitl_mcp_guard.audit checkpoint PATH --key-file KEYFILE` before restarting.
 
 ### What the checkpoint does not prevent
 
 - **Compromised key:** the server process needs the key to sign appends, so anyone who can read the key file or control the server process can forge signatures. Store the key file outside the log directory with permissions restricted to the server account.
 - **Rollback to an older signed pair:** someone who saved an earlier `(audit.jsonl, checkpoint.json)` pair can restore both together, and the pair will verify. Only the signed `ts` field inside the checkpoint then shows an earlier timestamp than expected.
 - **Checkpoint deletion:** someone without the key can delete the checkpoint file. Keyed verification will fail (showing the checkpoint is missing), though it cannot show what records were removed.
+- **Deleting both files:** deleting both the audit log and its checkpoint allows a keyed writer to start a fresh pair that verifies.
+- **Concurrent read during append:** because the JSONL record is written before the sidecar is replaced, a keyed `verify` running concurrently with an active writer can transiently report extra unsigned records (and on Windows can block the writer's `os.replace`).
 
 ## Diagnostics timeline and telemetry prompt export
 

@@ -106,10 +106,17 @@ class Guard:
             leg = evaluate({"type": "continue_mission"}, telemetry, self.policy)
             if leg.allowed:
                 leg = evaluate({"type": "goto_ned", **point, "speed_mps": cmd["speed_mps"]}, telemetry, self.policy)
-            self.audit.append({"event": "leg", "tool": tool, "index": index, **_verdict(leg), "telemetry": telemetry})
+            record = {"event": "leg", "tool": tool, "index": index, **_verdict(leg), "telemetry": telemetry}
+            recording_error = None
+            try:
+                self.audit.append(record)
+            except Exception as exc:
+                if leg.allowed:
+                    raise
+                recording_error = exc
             if not leg.allowed:
                 why = f"before waypoint {index}: {leg.rule}: {leg.reason}"
-                return self._abort(tool, why, leg.rule, telemetry, legs_flown=flown)
+                return self._abort(tool, why, leg.rule, telemetry, recording_error=recording_error, legs_flown=flown)
             target = leg.sanitized_cmd
             try:
                 self.vehicle.goto_ned(target["north_m"], target["east_m"], target["alt_m"], target["speed_mps"])
@@ -133,7 +140,10 @@ class Guard:
                                  abort_trigger_telemetry=exc.telemetry, **extra)
         return self._abort(tool, f"adapter error: {type(exc).__name__}: {exc}", "adapter_error", exc.telemetry, **extra)
 
-    def _abort(self, tool: str, why: str, rule: str, trigger: dict | None, **extra) -> dict:
+    def _abort(
+        self, tool: str, why: str, rule: str, trigger: dict | None, *,
+        recording_error: Exception | None = None, **extra,
+    ) -> dict:
         """Stop the command and log the telemetry that triggered the stop.
 
         RTL is commanded only when the vehicle is armed and still in GUIDED, or when its state
@@ -162,6 +172,10 @@ class Guard:
                 status = f"aborted, RTL commanded ({why})"
             except Exception as exc:
                 status = f"aborted, RTL command FAILED ({why}; RTL error: {type(exc).__name__}: {exc})"
+        if recording_error is not None:
+            if hasattr(recording_error, "add_note"):
+                recording_error.add_note(status)
+            raise recording_error
         return self._outcome(tool, status, abort_rule=rule, abort_trigger_telemetry=trigger, **extra)
 
     @staticmethod

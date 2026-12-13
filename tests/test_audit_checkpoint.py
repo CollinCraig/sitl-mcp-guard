@@ -186,6 +186,79 @@ def test_failed_leg_checkpoint_prevents_dispatch(tmp_path, monkeypatch):
         audit.verify_checkpoint(path, KEY)
 
 
+@pytest.mark.parametrize(("failure", "state", "expect_rtl"), [
+    ("checkpoint", "low", True),
+    ("checkpoint", "unknown", True),
+    ("checkpoint", "takeover", False),
+    ("checkpoint", "disarmed", False),
+    ("checkpoint", "healthy", False),
+    ("leg", "low", True),
+    ("outcome", "low", True),
+    pytest.param("locked", "low", True, marks=pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing")),
+])
+def test_grid_recording_failure(tmp_path, monkeypatch, failure, state, expect_rtl):
+    path = tmp_path / "audit.jsonl"
+    log = audit.AuditLog(path, KEY)
+    vehicle = FakeVehicle()
+    guard = Guard(vehicle, SafetyPolicy(), log)
+    guard.propose("propose_takeoff", {"type": "takeoff", "alt_m": 10})
+    move, append, replace = vehicle.goto_ned, log.append, os.replace
+    error = PermissionError("recording failed")
+    handle = None
+
+    def first_move(*args):
+        nonlocal handle
+        move(*args)
+        if state == "low":
+            vehicle.inject_low_battery(19)
+        elif state == "unknown":
+            vehicle.inject_telemetry_loss()
+        elif state == "takeover":
+            vehicle.inject_mode_change("LOITER")
+        elif state == "disarmed":
+            vehicle.armed = False
+        if failure == "locked":
+            handle = log.checkpoint_path.open("rb")
+
+    def record(row):
+        if failure == row["event"] and row.get("index", 1) == 1:
+            raise error
+        append(row)
+
+    def checkpoint(source, target):
+        if failure == "checkpoint" and audit.read(path)[-1].get("index") == 1:
+            raise error
+        replace(source, target)
+
+    monkeypatch.setattr(vehicle, "goto_ned", first_move)
+    monkeypatch.setattr(log, "append", record)
+    monkeypatch.setattr(audit.os, "replace", checkpoint)
+    points = [{"north_m": n, "east_m": 0, "alt_m": 10} for n in (10, 20)]
+    try:
+        with pytest.raises(PermissionError) as caught:
+            guard.propose("propose_inspection_grid", {"type": "inspection_grid", "speed_mps": 2, "waypoints": points})
+    finally:
+        if handle is not None:
+            handle.close()
+    if failure == "locked":
+        assert handle is not None and caught.value.winerror in (5, 32)
+    else:
+        assert caught.value is error
+    assert [call[0] for call in vehicle.calls] == ["takeoff", "goto_ned"] + (["rtl"] if expect_rtl else [])
+    rows, _ = audit.verified_read(path)
+    assert len(rows) == (4 if failure == "leg" else 5)
+    assert not any(row["event"] == "outcome" and row["tool"] == "propose_inspection_grid" for row in rows)
+    if failure in ("checkpoint", "locked"):
+        assert rows[-1]["verdict"] == ("ALLOW" if state == "healthy" else "DENY")
+        assert json.loads(log.checkpoint_path.read_bytes())["record_count"] == 4
+        with pytest.raises(ValueError, match="checkpoint mismatch"):
+            audit.verify_checkpoint(path, KEY)
+        with pytest.raises(ValueError, match="checkpoint mismatch"):
+            audit.AuditLog(path, KEY)
+    else:
+        assert audit.verify_checkpoint(path, KEY)[0] == len(rows)
+
+
 def test_a_record_appended_without_the_key_is_caught(signed):
     audit.AuditLog(signed).append({"event": "observation", "label": "unsigned"})
     assert audit.verify(signed) == 4
