@@ -31,7 +31,7 @@ Every record is passed through `_plain()` before `json.dumps()` so a hostile or 
 - `NaN`, `inf`, and `-inf` are stored by their Python `repr` string.
 - Integers with more digits than Python converts to text (more than 4300 digits by default) are stored as `<int of N bits>`.
 - Non-JSON objects are stored via `repr()`, or `<TypeName that cannot be printed: ExcType>` if `repr()` raises.
-- Circular references are abbreviated, and nesting deeper than 64 levels is cut off at depth 64 (`<nested deeper than 64 levels>`).
+- Circular references (including branching cycles) are abbreviated as `<cycle>`, and nesting deeper than 64 levels is cut off at depth 64 (`<nested deeper than 64 levels>`).
 
 ## Hash chain verification
 
@@ -99,7 +99,7 @@ python -m sitl_mcp_guard.audit checkpoint old-audit.jsonl --key-file /path/to/gu
 python -m sitl_mcp_guard.diagnostics signed-audit.jsonl --key-env GUARD_AUDIT_KEY
 ```
 
-Use `--checkpoint PATH` on `audit verify`, `audit checkpoint`, and `diagnostics` (or `--checkpoint-path PATH` on `server`) to store the checkpoint somewhere other than `<audit_path>.checkpoint.json`. Passing a custom checkpoint path without a key flag is a CLI error. Checkpoint output paths that resolve to the audit log (or, for `audit checkpoint`, to `--key-file`) are refused so signing cannot overwrite an input file.
+Use `--checkpoint PATH` on `audit verify`, `audit checkpoint`, and `diagnostics` (or `--checkpoint-path PATH` on `server`) to store the checkpoint somewhere other than `<audit_path>.checkpoint.json`. Passing a custom checkpoint path without a key flag is a CLI error. Checkpoint output paths that resolve to the audit log or key file (`--key-file` / `--checkpoint-key-file`) are refused so signing cannot overwrite an input file.
 
 Without a key, no checkpoint is read or written, the JSONL output is unchanged, and `audit verify PATH` checks only the hash chain. The recorded transcripts in `evidence/` are unsigned.
 
