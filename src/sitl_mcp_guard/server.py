@@ -10,16 +10,22 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import sys
 from contextvars import ContextVar
 from dataclasses import asdict, fields
+from io import TextIOWrapper
 
+import anyio
 import anyio.to_thread
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.stdio import stdio_server
 from pydantic import StrictFloat, StrictInt
 
 from sitl_mcp_guard.adapters import Vehicle, require_loopback_url
-from sitl_mcp_guard.audit import AuditLog, add_key_arguments, load_key
-from sitl_mcp_guard.guard import Guard
+from sitl_mcp_guard.audit import AuditConflictError, AuditLog, add_key_arguments, load_key
+from sitl_mcp_guard.guard import AuditWriteError, Guard
 from sitl_mcp_guard.safety_gate import SafetyPolicy, policy_problem
 
 INSTRUCTIONS = (
@@ -27,8 +33,52 @@ INSTRUCTIONS = (
     "and alt_m as height above home. Every propose_* call is checked by a deterministic safety "
     "gate and answered with verdict ALLOW or DENY plus the rule that decided. A DENY moves nothing. "
     "Calls run one at a time. trigger_rtl is always allowed and returns when RTL mode is confirmed, "
-    "not when the vehicle has landed."
+    "not when the vehicle has landed. If the vehicle does not confirm RTL, LAND, BRAKE and LOITER "
+    "are tried once each and the outcome names the mode that was confirmed as fallback_mode."
 )
+
+# The longest run of digits a JSON number may have before its decimal point or exponent.
+# The SDK's JSON parser stops at 4300 digits and then drops the whole message: no reply and
+# no audit record. No real coordinate, speed or request id comes near 600 digits.
+MAX_INT_DIGITS = 600
+# A JSON string, or a JSON number with its integer digits in group 1. Strings come first so
+# digits inside one are never taken for a number. Neither branch can fail after its first
+# character, so the scan is linear even on a line that is not valid JSON.
+_STRING_OR_NUMBER = re.compile(
+    r'"(?:[^"\\]|\\.|\\\Z)*(?:"|\Z)|-?([0-9]+)(?:\.[0-9]*)?(?:[eE][-+]?[0-9]*)?', re.DOTALL
+)
+
+
+def bound_json_integers(line: str) -> str:
+    """Replace each number with more than MAX_INT_DIGITS integer digits by a string that says so.
+
+    The message then parses, so the call is answered and audited like any other. Where a number
+    was required, the string fails the tool schema and the call is recorded as a DENY
+    (rejected_before_gate). Inside a waypoint the gate itself denies it, or ignores it when the
+    key is not one the gate reads. A number that is the request id comes back as that string.
+    """
+
+    def replace(match: re.Match) -> str:
+        digits = match.group(1)
+        if digits is None or len(digits) <= MAX_INT_DIGITS:
+            return match.group(0)
+        return f'"<number with {len(digits)} integer digits: too large to read>"'
+
+    return _STRING_OR_NUMBER.sub(replace, line)
+
+
+async def _bounded_lines(lines):
+    """The lines of stdin, each passed through bound_json_integers before the SDK parses it."""
+    async for line in lines:
+        yield bound_json_integers(line)
+
+
+async def serve_stdio(server: MCPServer) -> None:
+    """server.run("stdio"), with bound_json_integers between stdin and the SDK's parser."""
+    stdin = anyio.wrap_file(TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"))
+    async with stdio_server(stdin=_bounded_lines(stdin)) as (read_stream, write_stream):
+        lowlevel = server._lowlevel_server  # the same object MCPServer.run_stdio_async runs
+        await lowlevel.run(read_stream, write_stream, lowlevel.create_initialization_options())
 
 # A JSON number and nothing else. Without the strict types the SDK would turn true into 1.0
 # and "12" into 12.0 before the gate ever saw the value.
@@ -73,7 +123,19 @@ def build_server(
             await anyio.to_thread.run_sync(guard.reject, str(params.get("name")), params.get("arguments"), reason)
         return result
 
+    def propose(tool: str, cmd: dict) -> dict:
+        _entered_tool()
+        try:
+            return guard.propose(tool, cmd)
+        except AuditWriteError as exc:
+            # A ToolError reaches the agent with its text. Any other exception would be reported as
+            # a bare "Error executing tool", and the agent would not learn that the flight was stopped.
+            raise ToolError(str(exc)) from exc
+
     server = MCPServer("sitl-mcp-guard", instructions=INSTRUCTIONS, middleware=[audit_rejected_calls])
+    # The log holds its writer lock until the process ends. A program that builds a second server
+    # on the same log in one process closes the first log here: server.audit_log.close().
+    server.audit_log = guard.audit
 
     @server.tool()
     def get_telemetry() -> dict:
@@ -90,15 +152,13 @@ def build_server(
     @server.tool()
     def propose_takeoff(alt_m: Number) -> dict:
         """Propose arming and climbing to alt_m above home. Safety-gated."""
-        _entered_tool()
-        return guard.propose("propose_takeoff", {"type": "takeoff", "alt_m": alt_m})
+        return propose("propose_takeoff", {"type": "takeoff", "alt_m": alt_m})
 
     @server.tool()
     def propose_goto_ned(north_m: Number, east_m: Number, alt_m: Number, speed_mps: Number = 2.0) -> dict:
         """Propose flying to one position relative to home. Needs GUIDED mode. Safety-gated."""
-        _entered_tool()
         cmd = {"type": "goto_ned", "north_m": north_m, "east_m": east_m, "alt_m": alt_m, "speed_mps": speed_mps}
-        return guard.propose("propose_goto_ned", cmd)
+        return propose("propose_goto_ned", cmd)
 
     @server.tool()
     def propose_inspection_grid(waypoints: list[dict], speed_mps: Number = 2.0) -> dict:
@@ -107,15 +167,17 @@ def build_server(
         The whole list is validated before the first waypoint is flown. One bad waypoint denies all of it.
         Each leg is checked again on fresh telemetry just before it is flown.
         """
-        _entered_tool()
         cmd = {"type": "inspection_grid", "waypoints": waypoints, "speed_mps": speed_mps}
-        return guard.propose("propose_inspection_grid", cmd)
+        return propose("propose_inspection_grid", cmd)
 
     @server.tool()
     def trigger_rtl() -> dict:
-        """Switch to return-to-launch. Always allowed. Returns when RTL mode is confirmed, not at touchdown."""
-        _entered_tool()
-        return guard.propose("trigger_rtl", {"type": "rtl"})
+        """Switch to return-to-launch. Always allowed. Returns when RTL mode is confirmed, not at touchdown.
+
+        If the vehicle does not confirm RTL, LAND, BRAKE and LOITER are tried once each, in that order.
+        The outcome then names what happened and fallback_mode is the mode that was confirmed, or null.
+        """
+        return propose("trigger_rtl", {"type": "rtl"})
 
     return server
 
@@ -163,7 +225,11 @@ def main() -> None:
         from sitl_mcp_guard.adapters.fake_vehicle import FakeVehicle
 
         vehicle = FakeVehicle()
-    build_server(vehicle, policy, args.audit, checkpoint_key, args.checkpoint_path).run("stdio")
+    try:
+        server = build_server(vehicle, policy, args.audit, checkpoint_key, args.checkpoint_path)
+    except AuditConflictError as exc:
+        raise SystemExit(f"sitl-mcp-guard: {exc}") from None  # one line on stderr, exit status 1
+    anyio.run(serve_stdio, server)
 
 
 if __name__ == "__main__":

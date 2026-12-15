@@ -1,4 +1,4 @@
-"""Vehicle backends. Both implement the same four-method protocol."""
+"""Vehicle backends. Both implement the same five-method protocol."""
 
 from __future__ import annotations
 
@@ -6,6 +6,11 @@ import re
 from typing import Protocol
 
 _LOOPBACK_URL = re.compile(r"(tcp|tcpin|udp|udpin|udpout):(127\.0\.0\.1|localhost):([0-9]{1,5})")
+
+# What the guard tries, in this order and once each, when the vehicle does not confirm RTL.
+# LAND needs no position estimate, so it still works in the cases where Copter refuses RTL.
+# BRAKE and LOITER only hold position: they are the last resort when LAND is not confirmed either.
+FALLBACK_MODES = ("LAND", "BRAKE", "LOITER")
 
 
 class FlightStateChanged(RuntimeError):
@@ -48,6 +53,10 @@ class Vehicle(Protocol):
 
     rtl() returns "rtl_mode_confirmed" once the vehicle reports RTL mode. It does not
     wait for the landing.
+
+    fallback_mode(name) switches to one of FALLBACK_MODES and returns "<name>_mode_confirmed"
+    (lower case) once the vehicle reports that mode. It raises when the vehicle refuses or
+    does not confirm. The guard calls it only after rtl() has failed.
     """
 
     def telemetry(self) -> dict: ...
@@ -57,6 +66,8 @@ class Vehicle(Protocol):
     def goto_ned(self, north_m: float, east_m: float, alt_m: float, speed_mps: float) -> None: ...
 
     def rtl(self) -> str: ...
+
+    def fallback_mode(self, name: str) -> str: ...
 
 
 def require_loopback_url(url) -> str:

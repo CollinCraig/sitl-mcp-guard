@@ -17,7 +17,12 @@ os.environ.setdefault("MAVLINK20", "1")  # must be set before pymavlink is impor
 
 from pymavlink import mavutil  # noqa: E402
 
-from sitl_mcp_guard.adapters import FlightModeChanged, VehicleDisarmed, require_loopback_url  # noqa: E402
+from sitl_mcp_guard.adapters import (  # noqa: E402
+    FALLBACK_MODES,
+    FlightModeChanged,
+    VehicleDisarmed,
+    require_loopback_url,
+)
 from sitl_mcp_guard.safety_gate import SafetyPolicy, evaluate  # noqa: E402
 
 mavlink = mavutil.mavlink
@@ -144,6 +149,16 @@ class SitlMavlinkVehicle:
         """Switch to RTL and return once the vehicle reports that mode. Does not wait for the landing."""
         self._set_mode("RTL")
         return "rtl_mode_confirmed"
+
+    def fallback_mode(self, name: str) -> str:
+        """Switch to LAND, BRAKE or LOITER and return once the vehicle reports that mode.
+
+        For the guard's use after a failed RTL. Any other mode name is refused before anything is sent.
+        """
+        if name not in FALLBACK_MODES:
+            raise ValueError(f"{name!r} is not a fallback mode")
+        self._set_mode(name)
+        return f"{name.lower()}_mode_confirmed"
 
     # ---- MAVLink plumbing ----
 

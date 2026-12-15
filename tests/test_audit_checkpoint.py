@@ -87,7 +87,7 @@ def test_the_checkpoint_holds_exactly_the_documented_fields_and_signature(signed
 def test_the_key_never_reaches_the_log_the_checkpoint_or_a_leftover_file(signed):
     for item in signed.parent.iterdir():
         assert KEY not in item.read_bytes(), item.name
-    assert sorted(item.name for item in signed.parent.iterdir()) == ["audit.jsonl", "audit.jsonl.checkpoint.json"]
+    assert sorted(item.name for item in signed.parent.iterdir()) == ["audit.jsonl", "audit.jsonl.checkpoint.json", "audit.jsonl.lock"]
 
 
 def test_a_str_key_is_its_utf8_bytes(tmp_path):
@@ -258,7 +258,7 @@ def test_the_checkpoint_is_replaced_atomically_and_synced(signed, monkeypatch):
     assert len(synced) == 2  # the log record first, then the temporary checkpoint file
     assert [target for _, target in replaced] == [audit.default_checkpoint_path(signed)]
     assert audit.verify_checkpoint(signed, KEY)[0] == 4
-    assert len(list(signed.parent.iterdir())) == 2
+    assert sorted(item.name for item in signed.parent.iterdir()) == ["audit.jsonl", "audit.jsonl.checkpoint.json", "audit.jsonl.lock"]  # no temporary file is left
 
 
 def test_a_failed_checkpoint_write_keeps_the_old_checkpoint_and_leaves_no_temporary_file(signed, monkeypatch):
@@ -273,7 +273,7 @@ def test_a_failed_checkpoint_write_keeps_the_old_checkpoint_and_leaves_no_tempor
         log.append({"event": "observation", "label": "fourth"})
     monkeypatch.undo()
     assert audit.default_checkpoint_path(signed).read_bytes() == before
-    assert sorted(item.name for item in signed.parent.iterdir()) == ["audit.jsonl", "audit.jsonl.checkpoint.json"]
+    assert sorted(item.name for item in signed.parent.iterdir()) == ["audit.jsonl", "audit.jsonl.checkpoint.json", "audit.jsonl.lock"]
     # The record is in the log, the old checkpoint does not cover it, and that is reported.
     with pytest.raises(ValueError, match="log has 4 records, checkpoint covers 3"):
         audit.verify_checkpoint(signed, KEY)
@@ -364,7 +364,8 @@ def test_without_a_key_no_checkpoint_is_written_or_read(tmp_path):
     path = tmp_path / "audit.jsonl"
     log = write_log(path)
     assert log.checkpoint_path is None
-    assert [item.name for item in tmp_path.iterdir()] == ["audit.jsonl"]
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["audit.jsonl", "audit.jsonl.lock"]
+    log.close()  # one writer at a time: the next one below needs the lock
     audit.default_checkpoint_path(path).write_bytes(b"not a checkpoint")  # ignored by an unsigned writer and verifier
     audit.AuditLog(path, checkpoint_path=tmp_path / "unused.json").append({"event": "observation"})
     assert audit.verify(path) == 4 and audit.main(["verify", path]) == 0
@@ -529,6 +530,7 @@ def test_the_server_signs_its_audit_log_when_given_a_key(tmp_path):
 
     asyncio.run(go())
     assert audit.verify_checkpoint(path, KEY) == audit.scan(path) and audit.verify(path) == 3
+    built.audit_log.close()  # the first server has stopped
     drop_last_record(path)
     with pytest.raises(ValueError, match="audit log truncated"):
         server.build_server(FakeVehicle(), None, path, checkpoint_key=KEY)  # the next start refuses the cut log
