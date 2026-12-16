@@ -21,7 +21,7 @@ from sitl_mcp_guard.safety_gate import SafetyPolicy, evaluate
 mavlink = sitl_mavlink.mavlink
 HOME_LAT, HOME_LON = -353632610, 1491652300
 HEALTHY_EKF = 831
-MODES = {"STABILIZE": 0, "GUIDED": 4, "LOITER": 5, "RTL": 6, "LAND": 9}
+MODES = {"STABILIZE": 0, "GUIDED": 4, "LOITER": 5, "RTL": 6, "LAND": 9, "BRAKE": 17}
 ACCEPTED, FAILED = mavlink.MAV_RESULT_ACCEPTED, mavlink.MAV_RESULT_FAILED
 ARM, SET_MODE = mavlink.MAV_CMD_COMPONENT_ARM_DISARM, mavlink.MAV_CMD_DO_SET_MODE
 TAKEOFF, SPEED = mavlink.MAV_CMD_NAV_TAKEOFF, mavlink.MAV_CMD_DO_CHANGE_SPEED
@@ -689,3 +689,48 @@ def test_rtl_switches_mode_and_returns_without_waiting_for_the_landing(flying, l
     assert link.custom_mode == MODES["RTL"]
     assert (link.armed, link.relative_alt_mm) == (True, 10000)  # still in the air
     assert link.commands() == [SET_MODE]
+
+
+# ---- fallback modes after a refused RTL ----
+
+
+@pytest.mark.parametrize("name", ["LAND", "BRAKE", "LOITER"])
+def test_a_fallback_mode_is_set_and_confirmed_like_rtl(flying, link, name):
+    assert flying.fallback_mode(name) == f"{name.lower()}_mode_confirmed"
+    assert link.custom_mode == MODES[name] and link.commands() == [SET_MODE]
+
+
+@pytest.mark.parametrize("name", ["STABILIZE", "GUIDED", "RTL", "land", ""])
+def test_a_mode_that_is_not_a_fallback_is_refused_before_anything_is_sent(flying, link, name):
+    with pytest.raises(ValueError, match="not a fallback mode"):
+        flying.fallback_mode(name)
+    assert link.commands() == [] and link.custom_mode == MODES["GUIDED"]
+
+
+def test_a_refused_fallback_mode_raises(flying, link):
+    link.results[SET_MODE] = [FAILED]
+    with pytest.raises(RuntimeError, match=f"refused command {SET_MODE}"):
+        flying.fallback_mode("LAND")
+    assert link.custom_mode == MODES["GUIDED"]
+
+
+def test_guard_lands_through_the_adapter_when_the_autopilot_refuses_rtl(flying, link, tmp_path):
+    guard, records = guarded(flying, tmp_path)
+    link.results[SET_MODE] = [FAILED]  # the RTL request is refused, the next mode request is accepted
+    answer = guard.propose("trigger_rtl", {"type": "rtl"})
+    assert answer["outcome"].startswith(f"RTL command FAILED, LAND commanded (RTL error: RuntimeError: vehicle refused command {SET_MODE}")
+    assert answer["fallback_mode"] == "LAND"
+    assert link.commands() == [SET_MODE, SET_MODE] and link.custom_mode == MODES["LAND"]
+    assert [entry[2][1] for entry in link.sent if entry[0] == "command"] == [MODES["RTL"], MODES["LAND"]]
+    assert records()[-1]["telemetry"]["mode"] == "LAND"
+
+
+def test_guard_stops_after_four_refused_mode_requests(flying, link, tmp_path):
+    guard, records = guarded(flying, tmp_path)
+    link.results[SET_MODE] = [FAILED] * 10  # the autopilot refuses every mode change
+    answer = guard.propose("trigger_rtl", {"type": "rtl"})
+    assert answer["outcome"].startswith("RTL command FAILED, no fallback mode accepted (")
+    assert [entry[2][1] for entry in link.sent if entry[0] == "command"] == [
+        MODES["RTL"], MODES["LAND"], MODES["BRAKE"], MODES["LOITER"],
+    ]
+    assert link.custom_mode == MODES["GUIDED"] and answer["fallback_mode"] is None

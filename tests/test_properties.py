@@ -924,9 +924,9 @@ class Bench:
     def build(self, records, key=None) -> bytes:
         """Write records with the real writer into an empty log file. With a key every append is signed."""
         self.empty()
-        writer = audit.AuditLog(self.log, checkpoint_key=key)
-        for record in records:
-            writer.append(record)
+        with audit.AuditLog(self.log, checkpoint_key=key) as writer:  # one writer at a time: release the lock
+            for record in records:
+                writer.append(record)
         return self.log.read_bytes() if records else b""
 
     def on_disk(self, key=None):
@@ -972,7 +972,9 @@ def test_a_keyed_writer_signs_every_append_and_a_checkpoint_verifies_only_the_le
         writer.append(record)
         states.append((bench.log.read_bytes(), bench.sidecar.read_bytes()))
     assert bench.on_disk(KEY) == (len(records), head_of(states[-1][0]))
-    audit.AuditLog(bench.log, checkpoint_key=KEY).append({"event": "resumed"})  # a new writer picks the chain up
+    writer.close()  # one writer per log: the first one must let go before the next one opens
+    with audit.AuditLog(bench.log, checkpoint_key=KEY) as resumed:  # a new writer picks the chain up
+        resumed.append({"event": "resumed"})
     assert bench.on_disk(KEY)[0] == len(records) + 1
     lengths = range(1, len(states) + 1)
     for have, signed in ((have, signed) for have in lengths for signed in lengths):  # every log length with every checkpoint
@@ -1143,7 +1145,8 @@ def test_bytes_added_after_the_last_record_are_detected(bench, records, drawn):
 def test_a_record_chained_on_without_the_key_passes_the_chain_and_fails_the_checkpoint(bench, records, extra):
     count = len(records)
     bench.log.write_bytes(bench.sign(written(records)))
-    audit.AuditLog(bench.log).append(extra)  # the real writer, opened without the key
+    with audit.AuditLog(bench.log) as writer:  # the real writer, opened without the key
+        writer.append(extra)
     longer = bench.log.read_bytes()
     assert bench.chain(longer) == (count + 1, head_of(longer))
     assert f"log has {count + 1} records, checkpoint covers {count}" in bench.signed()
@@ -1346,7 +1349,15 @@ proposals = st.one_of(
 def test_the_guard_sends_only_what_the_gate_allowed_and_logs_every_proposal(bench, steps):
     bench.empty()
     vehicle, policy = FakeVehicle(), SafetyPolicy()
-    guard = Guard(vehicle, policy, audit.AuditLog(bench.log, checkpoint_key=KEY))
+    with audit.AuditLog(bench.log, checkpoint_key=KEY) as log:
+        verdicts = _run_guard_steps(Guard(vehicle, policy, log), vehicle, policy, steps)
+    if verdicts:
+        assert audit.verify_checkpoint(bench.log, KEY)[0] >= len(verdicts)
+        logged = [record["verdict"] for record in audit.read(bench.log) if record["event"] == "proposal"]
+        assert logged == verdicts
+
+
+def _run_guard_steps(guard, vehicle, policy, steps) -> list[str]:
     verdicts = []
     for cmd in steps:
         if cmd == "land":  # let an RTL finish, so a later takeoff can be allowed again
@@ -1367,7 +1378,4 @@ def test_the_guard_sends_only_what_the_gate_allowed_and_logs_every_proposal(benc
         assert moves == approved[:len(moves)]
         assert decision.allowed or vehicle.calls[sent:] == []
         assert all(type(item) is float and math.isfinite(item) for call in moves for item in call[1:])
-    if verdicts:
-        assert audit.verify_checkpoint(bench.log, KEY)[0] >= len(verdicts)
-        logged = [record["verdict"] for record in audit.read(bench.log) if record["event"] == "proposal"]
-        assert logged == verdicts
+    return verdicts

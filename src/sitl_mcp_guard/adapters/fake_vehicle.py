@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import math
 
+from sitl_mcp_guard.adapters import FALLBACK_MODES
+
 
 class FakeVehicle:
     CLIMB_MPS = 2.5
@@ -28,6 +30,7 @@ class FakeVehicle:
         self.calls: list[tuple] = []  # every command the adapter was asked to run
         self._ekf_fails_at_s: float | None = None
         self._telemetry_lost = False
+        self._refused_modes: set[str] = set()
 
     def telemetry(self) -> dict:
         if self._telemetry_lost:
@@ -68,8 +71,15 @@ class FakeVehicle:
 
     def rtl(self) -> str:
         self.calls.append(("rtl",))
-        self.mode = "RTL"
+        self._switch_mode("RTL")
         return "rtl_mode_confirmed"
+
+    def fallback_mode(self, name: str) -> str:
+        self.calls.append(("fallback_mode", name))
+        if name not in FALLBACK_MODES:
+            raise ValueError(f"{name!r} is not a fallback mode")
+        self._switch_mode(name)
+        return f"{name.lower()}_mode_confirmed"
 
     def complete_rtl(self) -> None:
         """Simulate what the autopilot does after the mode switch: fly home, land, disarm."""
@@ -96,6 +106,15 @@ class FakeVehicle:
     def inject_mode_change(self, mode: str) -> None:
         """A failsafe or a pilot took over: the vehicle is now in another flight mode."""
         self.mode = mode
+
+    def inject_mode_refusal(self, *modes: str) -> None:
+        """The autopilot refuses these mode changes from now on, like Copter refuses RTL without a position."""
+        self._refused_modes.update(modes)
+
+    def _switch_mode(self, name: str) -> None:
+        if name in self._refused_modes:
+            raise RuntimeError(f"vehicle refused mode {name}")
+        self.mode = name
 
     def _advance(self, seconds: float) -> None:
         self.clock_s += seconds

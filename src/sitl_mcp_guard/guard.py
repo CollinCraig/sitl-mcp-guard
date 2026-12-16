@@ -10,15 +10,29 @@ Order for every proposal:
 One lock covers all of it. Proposals run one at a time, so two calls can never
 interleave telemetry reads and commands on the vehicle link. The cost: a call that
 arrives during a move, including trigger_rtl, waits until that move has finished.
+
+Two things can stop a flight from inside the guard, and both end the same way:
+
+- An abort (a denied leg, an adapter error) commands RTL when the vehicle is armed and
+  still in GUIDED, or when its state is unknown.
+- A failed audit write does the same and then raises AuditWriteError. The guard does not
+  fly on without an audit trail, and it does not leave the vehicle armed in GUIDED either.
+
+When the vehicle does not confirm RTL, LAND, BRAKE and LOITER are tried in that order,
+once each. That is at most four mode commands, never a retry loop.
 """
 
 from __future__ import annotations
 
 import threading
 
-from sitl_mcp_guard.adapters import FlightStateChanged, Vehicle
+from sitl_mcp_guard.adapters import FALLBACK_MODES, FlightStateChanged, Vehicle
 from sitl_mcp_guard.audit import AuditLog
 from sitl_mcp_guard.safety_gate import GateDecision, SafetyPolicy, evaluate
+
+
+class AuditWriteError(RuntimeError):
+    """An audit record could not be written. The message says what was done with the vehicle."""
 
 
 def _verdict(decision: GateDecision) -> dict:
@@ -28,6 +42,10 @@ def _verdict(decision: GateDecision) -> dict:
         "reason": decision.reason,
         "sanitized_cmd": decision.sanitized_cmd,
     }
+
+
+def _error(label: str, exc: Exception) -> str:
+    return f"{label}: {type(exc).__name__}: {exc}"
 
 
 class Guard:
@@ -46,7 +64,7 @@ class Guard:
             telemetry = self._read_telemetry()
             decision = evaluate(cmd, telemetry, self.policy)
             record = {"event": "proposal", "tool": tool, "proposal": cmd, **_verdict(decision), "telemetry": telemetry}
-            self.audit.append(record)
+            self._record(tool, record)
             result = {"verdict": record["verdict"], "rule": decision.rule, "reason": decision.reason}
             if decision.allowed:
                 result.update(self._execute(tool, decision.sanitized_cmd))
@@ -55,7 +73,8 @@ class Guard:
     def reject(self, tool: str, arguments, reason: str) -> None:
         """Record a call that was refused before it reached the gate (for example by the MCP schema)."""
         with self._lock:
-            self.audit.append(
+            self._record(
+                tool,
                 {
                     "event": "proposal",
                     "tool": tool,
@@ -65,7 +84,7 @@ class Guard:
                     "reason": reason,
                     "sanitized_cmd": None,
                     "telemetry": self._read_telemetry(),
-                }
+                },
             )
 
     def _read_telemetry(self) -> dict | None:
@@ -74,12 +93,44 @@ class Guard:
         except Exception:
             return None
 
+    def _record(self, tool: str, record: dict, flight_stopped: bool = False, **extra) -> None:
+        """Append one audit record. When that fails, stop the flight and raise AuditWriteError.
+
+        The log can fail in the middle of a mission: a full disk, a locked file, a checkpoint that
+        cannot be replaced, a second writer. The vehicle may then be armed in GUIDED with a guard
+        that will not command it again, so the flight is stopped exactly as an abort stops it,
+        from the telemetry of the record that could not be written.
+
+        flight_stopped is True for the outcome of a command that already stopped the flight or
+        handed it over (an abort, an RTL). Nothing more is commanded then.
+
+        After stopping, one outcome record is tried, because some failures do not last. Whether
+        or not it is written, the call ends with AuditWriteError: its audit trail has a gap.
+        """
+        try:
+            self.audit.append(record)
+        except Exception as exc:
+            why = _error("audit write failed", exc)
+            if flight_stopped:
+                raise AuditWriteError(f"{why}; outcome not recorded: {record.get('status')}") from exc
+            trigger = record.get("telemetry")
+            action, detail, found = self._stop_flight(trigger)
+            status = f"aborted, {action} ({why}{detail})"
+            try:
+                self.audit.append({
+                    "event": "outcome", "tool": tool, "status": status, "abort_rule": "audit_failure",
+                    "abort_trigger_telemetry": trigger, **extra, **found, "telemetry": self._read_telemetry(),
+                })
+            except Exception:
+                pass  # the caller still learns what was done: it is in the error below
+            raise AuditWriteError(status) from exc
+
     def _execute(self, tool: str, cmd: dict) -> dict:
         if cmd["type"] == "inspection_grid":
             return self._fly_grid(tool, cmd)
+        if cmd["type"] == "rtl":
+            return self._rtl(tool)
         try:
-            if cmd["type"] == "rtl":
-                return self._outcome(tool, self.vehicle.rtl())
             if cmd["type"] == "takeoff":
                 self.vehicle.takeoff(cmd["alt_m"])
             else:
@@ -87,11 +138,17 @@ class Guard:
         except FlightStateChanged as exc:
             return self._observed_abort(tool, exc)
         except Exception as exc:
-            if cmd["type"] == "rtl":
-                return self._outcome(tool, f"failed: RTL command error: {type(exc).__name__}: {exc}")
-            why = f"adapter error: {type(exc).__name__}: {exc}"
-            return self._abort(tool, why, "adapter_error", self._read_telemetry())
+            return self._abort(tool, _error("adapter error", exc), "adapter_error", self._read_telemetry())
         return self._outcome(tool, "completed")
+
+    def _rtl(self, tool: str) -> dict:
+        """trigger_rtl: RTL, and the same bounded fallback as an abort when RTL is not confirmed."""
+        try:
+            confirmed = self.vehicle.rtl()
+        except Exception as exc:
+            action, errors, mode = self._fallback(exc)
+            return self._outcome(tool, f"{action} ({'; '.join(errors)})", flight_stopped=True, fallback_mode=mode)
+        return self._outcome(tool, confirmed, flight_stopped=True)
 
     def _fly_grid(self, tool: str, cmd: dict) -> dict:
         """Fly an approved grid. Every leg is gated again on fresh telemetry just before it is sent.
@@ -107,23 +164,17 @@ class Guard:
             if leg.allowed:
                 leg = evaluate({"type": "goto_ned", **point, "speed_mps": cmd["speed_mps"]}, telemetry, self.policy)
             record = {"event": "leg", "tool": tool, "index": index, **_verdict(leg), "telemetry": telemetry}
-            recording_error = None
-            try:
-                self.audit.append(record)
-            except Exception as exc:
-                if leg.allowed:
-                    raise
-                recording_error = exc
+            self._record(tool, record, legs_flown=flown)
             if not leg.allowed:
                 why = f"before waypoint {index}: {leg.rule}: {leg.reason}"
-                return self._abort(tool, why, leg.rule, telemetry, recording_error=recording_error, legs_flown=flown)
+                return self._abort(tool, why, leg.rule, telemetry, legs_flown=flown)
             target = leg.sanitized_cmd
             try:
                 self.vehicle.goto_ned(target["north_m"], target["east_m"], target["alt_m"], target["speed_mps"])
             except FlightStateChanged as exc:
                 return self._observed_abort(tool, exc, legs_flown=flown)
             except Exception as exc:
-                why = f"adapter error at waypoint {index}: {type(exc).__name__}: {exc}"
+                why = _error(f"adapter error at waypoint {index}", exc)
                 return self._abort(tool, why, "adapter_error", self._read_telemetry(), legs_flown=flown)
             flown += 1
         return self._outcome(tool, "completed", legs_flown=flown)
@@ -136,47 +187,81 @@ class Guard:
         """
         rule = self._observed_rule(exc.telemetry)
         if rule:
-            return self._outcome(tool, f"aborted, no RTL sent: {exc}", abort_rule=rule,
+            return self._outcome(tool, f"aborted, no RTL sent: {exc}", flight_stopped=True, abort_rule=rule,
                                  abort_trigger_telemetry=exc.telemetry, **extra)
-        return self._abort(tool, f"adapter error: {type(exc).__name__}: {exc}", "adapter_error", exc.telemetry, **extra)
+        return self._abort(tool, _error("adapter error", exc), "adapter_error", exc.telemetry, **extra)
 
-    def _abort(
-        self, tool: str, why: str, rule: str, trigger: dict | None, *,
-        recording_error: Exception | None = None, **extra,
-    ) -> dict:
+    def _abort(self, tool: str, why: str, rule: str, trigger: dict | None, **extra) -> dict:
         """Stop the command and log the telemetry that triggered the stop.
-
-        RTL is commanded only when the vehicle is armed and still in GUIDED, or when its state
-        is unknown. A vehicle that is disarmed, or that a failsafe or a pilot already moved to
-        another mode (LAND, RTL, BRAKE, LOITER, ...), is left alone: the abort must not override it.
-
-        That decision needs current telemetry. When the trigger is missing or stale, one new read
-        is tried. If that is not fresh either, the state counts as unknown.
 
         rule names what stopped the command: the gate rule that denied a leg, or adapter_error.
         Every abort outcome carries it as abort_rule.
         """
+        action, detail, found = self._stop_flight(trigger)
+        status = f"aborted, {action} ({why}{detail})"
+        return self._outcome(tool, status, flight_stopped=True, abort_rule=rule, abort_trigger_telemetry=trigger,
+                             **extra, **found)
+
+    def _stop_flight(self, trigger: dict | None) -> tuple[str, str, dict]:
+        """Send the vehicle home, or leave it alone. Return (what was done, error detail, audit fields).
+
+        RTL is commanded only when the vehicle is armed and still in GUIDED, or when its state
+        is unknown. A vehicle that is disarmed, or that a failsafe or a pilot already moved to
+        another mode (LAND, RTL, BRAKE, LOITER, ...), is left alone: the stop must not override it.
+
+        That decision needs current telemetry. When the trigger is missing or stale, one new read
+        is tried. If that is not fresh either, the state counts as unknown. A sample whose aggregate
+        age is unknown (no position) still counts when it shows a disarm or a mode change.
+        """
+        found: dict = {}
         state = trigger if self._usable_abort_state(trigger) else None
         if state is None:
             recheck = self._read_telemetry()
-            extra["abort_recheck_telemetry"] = recheck
+            found["abort_recheck_telemetry"] = recheck
             state = recheck if self._usable_abort_state(recheck) else {}
+        taken = self._taken_over(state)
+        if taken is not None:
+            return f"no RTL sent: {taken}", "", found
+        try:
+            self.vehicle.rtl()
+        except Exception as exc:
+            action, errors, found["fallback_mode"] = self._fallback(exc)
+            return action, "; " + "; ".join(errors), found
+        return "RTL commanded", "", found
+
+    def _fallback(self, rtl_error: Exception) -> tuple[str, list[str], str | None]:
+        """RTL was not confirmed. Try each fallback mode once. Return (what was done, errors, confirmed mode).
+
+        Copter refuses RTL without a good position, and a lost position is a common reason to stop.
+        LAND needs no position. BRAKE and LOITER only hold, for the case that LAND is not confirmed.
+
+        Before each attempt the vehicle is read again. Fresh telemetry that shows a disarm or any
+        mode other than GUIDED ends the sequence: a failsafe or a pilot has the vehicle (or the
+        RTL did take effect and only its confirmation was lost), and no fallback may override that.
+        """
+        errors = [_error("RTL error", rtl_error)]
+        for mode in FALLBACK_MODES:
+            state = self._read_telemetry()
+            taken = self._taken_over(state) if self._usable_abort_state(state) else None
+            if taken is not None:
+                return f"RTL command FAILED, no fallback sent: {taken}", errors, None
+            try:
+                self.vehicle.fallback_mode(mode)
+            except Exception as exc:
+                errors.append(_error(f"{mode} error", exc))
+            else:
+                return f"RTL command FAILED, {mode} commanded", errors, mode
+        return "RTL command FAILED, no fallback mode accepted", errors, None
+
+    @staticmethod
+    def _taken_over(state: dict) -> str | None:
+        """Why a vehicle in this state must be left alone, or None when the guard still has it."""
         mode = state.get("mode")
         if state.get("armed") is False:
-            status = f"aborted, no RTL sent: vehicle is disarmed ({why})"
-        elif isinstance(mode, str) and mode != "GUIDED":
-            status = f"aborted, no RTL sent: vehicle is already in {mode} mode ({why})"
-        else:
-            try:
-                self.vehicle.rtl()
-                status = f"aborted, RTL commanded ({why})"
-            except Exception as exc:
-                status = f"aborted, RTL command FAILED ({why}; RTL error: {type(exc).__name__}: {exc})"
-        if recording_error is not None:
-            if hasattr(recording_error, "add_note"):
-                recording_error.add_note(status)
-            raise recording_error
-        return self._outcome(tool, status, abort_rule=rule, abort_trigger_telemetry=trigger, **extra)
+            return "vehicle is disarmed"
+        if isinstance(mode, str) and mode != "GUIDED":
+            return f"vehicle is already in {mode} mode"
+        return None
 
     @staticmethod
     def _observed_rule(telemetry) -> str | None:
@@ -199,9 +284,10 @@ class Guard:
         is_number = isinstance(age, (int, float)) and not isinstance(age, bool)
         return is_number and 0 <= age <= self.policy.max_telemetry_age_s
 
-    def _outcome(self, tool: str, status: str, **extra) -> dict:
+    def _outcome(self, tool: str, status: str, flight_stopped: bool = False, **extra) -> dict:
         record = {"event": "outcome", "tool": tool, "status": status, **extra, "telemetry": self._read_telemetry()}
-        self.audit.append(record)
+        carried = {key: value for key, value in extra.items() if key == "legs_flown"}
+        self._record(tool, record, flight_stopped, **carried)
         for audit_only in ("abort_trigger_telemetry", "abort_recheck_telemetry"):
             extra.pop(audit_only, None)  # the caller gets the status text
         return {"outcome": status, **extra}

@@ -43,6 +43,10 @@ class Flight:
             return {"error": result.content[0].text}
         return json.loads(result.content[0].text)
 
+    def stop(self) -> None:
+        """The server process has ended: its audit log is closed and the writer lock is free."""
+        self.server.audit_log.close()
+
     def records(self, event: str | None = None) -> list[dict]:
         if not self.audit_path.exists():
             return []
@@ -265,7 +269,8 @@ def test_an_integer_too_long_to_print_is_denied_and_the_denial_is_still_audited(
     assert answer["verdict"] == "ALLOW"  # an unknown key is dropped by the gate, whatever it holds
     assert airborne.vehicle.calls == [("takeoff", 10.0), ("goto_ned", 10.0, 0.0, 10.0, 2.0)]
     denied, allowed = airborne.records("proposal")[-2:]
-    described = f"<int of {endless.bit_length()} bits>"
+    described = audit._plain(endless)
+    assert described.startswith(f"<integer of {endless.bit_length()} bits, too large to record")
     assert (denied["verdict"], denied["proposal"]["north_m"]) == ("DENY", described)
     assert (allowed["verdict"], allowed["proposal"]["waypoints"][0]["note"]) == ("ALLOW", described)
     assert audit.verify(airborne.audit_path) == len(airborne.records())
@@ -314,8 +319,10 @@ def test_an_error_after_the_tool_started_is_not_logged_as_a_pre_gate_rejection(f
 
     monkeypatch.setattr(audit.AuditLog, "append", append_unless_outcome)
     answer = flight.call("propose_takeoff", alt_m=10)
-    assert "error" in answer  # the client sees a tool error, not a verdict
-    assert flight.vehicle.calls == [("takeoff", 10.0)]  # the command had already been dispatched
+    # The client sees a tool error, not a verdict, and the error says what was done with the vehicle.
+    assert answer["error"].endswith("aborted, RTL commanded (audit write failed: OSError: disk full)")
+    # The command had already been dispatched. The guard cannot record it, so it sends the vehicle home.
+    assert flight.vehicle.calls == [("takeoff", 10.0), ("rtl",)]
     records = flight.records()
     assert [(r["event"], r["verdict"], r["rule"]) for r in records] == [("proposal", "ALLOW", "ok")]
 
@@ -764,6 +771,7 @@ def test_audit_chain_cannot_see_a_cut_off_tail_without_the_head_hash(airborne):
 ])
 def test_a_damaged_audit_file_is_refused_by_verify_and_by_a_new_writer(airborne, damage, message):
     path = airborne.audit_path
+    airborne.stop()
     path.write_bytes(damage(path.read_bytes()))
     with pytest.raises(ValueError, match=message):
         audit.verify(path)
@@ -813,6 +821,7 @@ def test_a_record_cannot_overwrite_the_chain_fields(tmp_path):
 def test_audit_log_is_appended_across_server_restarts(tmp_path):
     first = Flight(tmp_path)
     first.call("propose_takeoff", alt_m=10)
+    first.stop()
     second = Flight(tmp_path, first.vehicle)  # a new server on the same audit file
     second.call("propose_goto_ned", north_m=10, east_m=0, alt_m=10)
     assert [r["seq"] for r in second.records()] == [0, 1, 2, 3]

@@ -21,7 +21,7 @@ from mcp import Client
 
 from sitl_mcp_guard import audit, server
 from sitl_mcp_guard.adapters.fake_vehicle import FakeVehicle
-from sitl_mcp_guard.guard import Guard
+from sitl_mcp_guard.guard import AuditWriteError, Guard
 from sitl_mcp_guard.safety_gate import SafetyPolicy
 
 KEY = b"correct horse battery staple"
@@ -89,7 +89,7 @@ def test_the_checkpoint_holds_exactly_the_documented_fields_and_signature(signed
 def test_the_key_never_reaches_the_log_the_checkpoint_or_a_leftover_file(signed):
     for item in signed.parent.iterdir():
         assert KEY not in item.read_bytes(), item.name
-    assert sorted(item.name for item in signed.parent.iterdir()) == ["audit.jsonl", "audit.jsonl.checkpoint.json"]
+    assert sorted(item.name for item in signed.parent.iterdir()) == ["audit.jsonl", "audit.jsonl.checkpoint.json", "audit.jsonl.lock"]
 
 
 def test_a_str_key_is_its_utf8_bytes(tmp_path):
@@ -164,7 +164,7 @@ def test_branching_cycles_are_cut_without_losing_shared_values(tmp_path, monkeyp
     assert record["shared"] == [shared, shared]
 
 
-def test_failed_leg_checkpoint_prevents_dispatch(tmp_path, monkeypatch):
+def test_failed_leg_checkpoint_prevents_dispatch_and_stops_the_flight(tmp_path, monkeypatch):
     path = tmp_path / "audit.jsonl"
     vehicle = FakeVehicle()
     vehicle.takeoff(10)
@@ -178,12 +178,15 @@ def test_failed_leg_checkpoint_prevents_dispatch(tmp_path, monkeypatch):
 
     monkeypatch.setattr(audit.os, "replace", fail_leg)
     cmd = {"type": "inspection_grid", "waypoints": [{"north_m": 5, "east_m": 0, "alt_m": 10}], "speed_mps": 2}
-    with pytest.raises(PermissionError, match="checkpoint locked"):
+    with pytest.raises(AuditWriteError, match="checkpoint locked") as caught:
         guard.propose("propose_inspection_grid", cmd)
-    assert vehicle.calls == [("takeoff", 10)]
-    assert audit.verify(path) == 2
-    with pytest.raises(ValueError, match="checkpoint mismatch"):
-        audit.verify_checkpoint(path, KEY)
+    assert isinstance(caught.value.__cause__, PermissionError)
+    # The leg is never flown. The vehicle was armed in GUIDED, so the flight is stopped with RTL.
+    assert vehicle.calls == [("takeoff", 10), ("rtl",)]
+    rows, _ = audit.verified_read(path)
+    assert [row["event"] for row in rows] == ["proposal", "leg", "outcome"]
+    assert rows[-1]["abort_rule"] == "audit_failure"
+    assert audit.verify_checkpoint(path, KEY)[0] == 3  # the outcome append re-signed the whole log
 
 
 @pytest.mark.parametrize(("failure", "state", "expect_rtl"), [
@@ -191,7 +194,7 @@ def test_failed_leg_checkpoint_prevents_dispatch(tmp_path, monkeypatch):
     ("checkpoint", "unknown", True),
     ("checkpoint", "takeover", False),
     ("checkpoint", "disarmed", False),
-    ("checkpoint", "healthy", False),
+    ("checkpoint", "healthy", True),  # an allowed leg that cannot be recorded is not flown: RTL
     ("leg", "low", True),
     ("outcome", "low", True),
     pytest.param("locked", "low", True, marks=pytest.mark.skipif(sys.platform != "win32", reason="Windows sharing")),
@@ -235,24 +238,36 @@ def test_grid_recording_failure(tmp_path, monkeypatch, failure, state, expect_rt
     monkeypatch.setattr(audit.os, "replace", checkpoint)
     points = [{"north_m": n, "east_m": 0, "alt_m": 10} for n in (10, 20)]
     try:
-        with pytest.raises(PermissionError) as caught:
+        with pytest.raises(AuditWriteError) as caught:
             guard.propose("propose_inspection_grid", {"type": "inspection_grid", "speed_mps": 2, "waypoints": points})
     finally:
         if handle is not None:
             handle.close()
     if failure == "locked":
-        assert handle is not None and caught.value.winerror in (5, 32)
+        assert handle is not None and caught.value.__cause__.winerror in (5, 32)
     else:
-        assert caught.value is error
+        assert caught.value.__cause__ is error
     assert [call[0] for call in vehicle.calls] == ["takeoff", "goto_ned"] + (["rtl"] if expect_rtl else [])
     rows, _ = audit.verified_read(path)
-    assert len(rows) == (4 if failure == "leg" else 5)
-    assert not any(row["event"] == "outcome" and row["tool"] == "propose_inspection_grid" for row in rows)
+    grid_outcomes = [row for row in rows if row["event"] == "outcome" and row["tool"] == "propose_inspection_grid"]
+    if failure == "outcome":
+        # The abort already stopped the flight. Its outcome could not be written, and nothing more is commanded.
+        assert len(rows) == 5 and grid_outcomes == []
+        assert "outcome not recorded" in str(caught.value)
+    else:
+        # The stop after the failed write is recorded once, as an audit_failure outcome.
+        assert [row["abort_rule"] for row in grid_outcomes] == ["audit_failure"]
+        assert len(rows) == (5 if failure == "leg" else 6)
     if failure in ("checkpoint", "locked"):
-        assert rows[-1]["verdict"] == ("ALLOW" if state == "healthy" else "DENY")
+        leg = rows[4]
+        assert (leg["event"], leg["index"]) == ("leg", 1)
+        assert leg["verdict"] == ("ALLOW" if state == "healthy" else "DENY")
+    if failure == "locked":
+        # The reader still held the checkpoint, so the outcome could not be signed either.
         assert json.loads(log.checkpoint_path.read_bytes())["record_count"] == 4
         with pytest.raises(ValueError, match="checkpoint mismatch"):
             audit.verify_checkpoint(path, KEY)
+        log.close()
         with pytest.raises(ValueError, match="checkpoint mismatch"):
             audit.AuditLog(path, KEY)
     else:
@@ -374,7 +389,7 @@ def test_the_checkpoint_is_replaced_atomically_and_synced(signed, monkeypatch):
     assert len(synced) == 2  # the log record first, then the temporary checkpoint file
     assert [target for _, target in replaced] == [audit.default_checkpoint_path(signed)]
     assert audit.verify_checkpoint(signed, KEY)[0] == 4
-    assert len(list(signed.parent.iterdir())) == 2
+    assert sorted(item.name for item in signed.parent.iterdir()) == ["audit.jsonl", "audit.jsonl.checkpoint.json", "audit.jsonl.lock"]  # no temporary file is left
 
 
 def test_a_failed_checkpoint_write_keeps_the_old_checkpoint_and_leaves_no_temporary_file(signed, monkeypatch):
@@ -389,7 +404,7 @@ def test_a_failed_checkpoint_write_keeps_the_old_checkpoint_and_leaves_no_tempor
         log.append({"event": "observation", "label": "fourth"})
     monkeypatch.undo()
     assert audit.default_checkpoint_path(signed).read_bytes() == before
-    assert sorted(item.name for item in signed.parent.iterdir()) == ["audit.jsonl", "audit.jsonl.checkpoint.json"]
+    assert sorted(item.name for item in signed.parent.iterdir()) == ["audit.jsonl", "audit.jsonl.checkpoint.json", "audit.jsonl.lock"]
     # The record is in the log, the old checkpoint does not cover it, and that is reported.
     with pytest.raises(ValueError, match="log has 4 records, checkpoint covers 3"):
         audit.verify_checkpoint(signed, KEY)
@@ -480,7 +495,8 @@ def test_without_a_key_no_checkpoint_is_written_or_read(tmp_path):
     path = tmp_path / "audit.jsonl"
     log = write_log(path)
     assert log.checkpoint_path is None
-    assert [item.name for item in tmp_path.iterdir()] == ["audit.jsonl"]
+    assert sorted(item.name for item in tmp_path.iterdir()) == ["audit.jsonl", "audit.jsonl.lock"]
+    log.close()  # one writer at a time: the next one below needs the lock
     audit.default_checkpoint_path(path).write_bytes(b"not a checkpoint")  # ignored by an unsigned writer and verifier
     audit.AuditLog(path, checkpoint_path=tmp_path / "unused.json").append({"event": "observation"})
     assert audit.verify(path) == 4 and audit.main(["verify", path]) == 0
@@ -700,6 +716,7 @@ def test_the_server_signs_its_audit_log_when_given_a_key(tmp_path):
 
     asyncio.run(go())
     assert audit.verify_checkpoint(path, KEY) == audit.scan(path) and audit.verify(path) == 3
+    built.audit_log.close()  # the first server has stopped
     drop_last_record(path)
     with pytest.raises(ValueError, match="audit log truncated"):
         server.build_server(FakeVehicle(), None, path, checkpoint_key=KEY)  # the next start refuses the cut log

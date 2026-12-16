@@ -18,6 +18,15 @@ Limits: someone who can read the key can sign anything, so keep the key file awa
 from the log. Someone who saved an older checkpoint can put it back with the log
 cut to match, and that pair verifies: only the signed ts shows the older time.
 
+One writer per log. Two writers would each keep their own record count and head hash
+and write lines that both claim the same place in the chain, which breaks it for good.
+An AuditLog therefore holds an exclusive operating system lock on PATH.lock from the
+moment it opens until close() or the end of the process, and a second AuditLog on the
+same log is refused with AuditConflictError. The lock is advisory: it stops other
+AuditLog writers, not a program that ignores it. For that case every append first
+checks that the file is exactly as long as this writer left it, and refuses to write
+when it is not. Readers (verify, scan, read) take no lock.
+
 Verify a log:        python -m sitl_mcp_guard.audit verify PATH
 With a checkpoint:   python -m sitl_mcp_guard.audit verify PATH --key-file KEYFILE
 Sign an intact log:  python -m sitl_mcp_guard.audit checkpoint PATH --key-file KEYFILE
@@ -31,6 +40,7 @@ the same key. The key is never taken from a command line value.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import hmac
 import json
@@ -40,23 +50,35 @@ import re
 import sys
 import tempfile
 import threading
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 
 GENESIS = "0" * 64
+# An integer with more bits than this is stored as a short description, not as a number.
+# Python refuses to print an integer above its digit limit (4300 by default, never set below
+# 640), so json.dumps would raise on it. 2048 bits is 617 digits: under every such limit, and
+# far beyond any number the safety gate can accept.
+MAX_INT_BITS = 2048
 CHECKPOINT_VERSION = 1
 _CHECKPOINT_FIELDS = {"version", "record_count", "tail_sha256", "ts", "hmac_sha256"}
 _SHA256_HEX = re.compile(r"[0-9a-f]{64}")
 _MAX_DEPTH = 64  # a record nested deeper than this is cut off there: see _plain()
 
 
+class AuditConflictError(RuntimeError):
+    """Another writer holds this audit log, or the file changed under this writer."""
+
+
 def _plain(value, depth: int = 0, ancestors: frozenset[int] = frozenset()):
     """Make any value safe for strict JSON, so that a record can always be written.
 
-    NaN and infinity are not valid JSON numbers and are stored as their repr. An integer with
-    more digits than Python converts to text, a key or an object that cannot be printed, and
-    anything nested deeper than _MAX_DEPTH are stored as a short description. Without that,
-    json.dumps() raises and the record, for example a denied proposal, is never logged.
+    NaN and infinity are not valid JSON numbers and are stored as their repr. An integer of more
+    than MAX_INT_BITS bits is replaced by its size and a hash of its hexadecimal form, so the
+    record is still written and the value can still be told apart from another one. A key or an
+    object that cannot be printed, and anything nested deeper than _MAX_DEPTH, are stored as a
+    short description. Without that, json.dumps() raises and the record, for example a denied
+    proposal, is never logged.
     """
     if depth > _MAX_DEPTH:
         return f"<nested deeper than {_MAX_DEPTH} levels>"
@@ -70,10 +92,9 @@ def _plain(value, depth: int = 0, ancestors: frozenset[int] = frozenset()):
             return {_text(str, key): _plain(item, depth + 1, ancestors) for key, item in value.items()}
         return [_plain(item, depth + 1, ancestors) for item in value]
     if isinstance(value, int) and not isinstance(value, bool):
-        try:
-            str(value)
-        except ValueError:  # over sys.get_int_max_str_digits() digits: json.dumps() would fail the same way
-            return f"<int of {value.bit_length()} bits>"
+        if value.bit_length() > MAX_INT_BITS:
+            digest = hashlib.sha256(hex(value).encode("ascii")).hexdigest()
+            return f"<integer of {value.bit_length()} bits, too large to record: sha256 of hex form {digest}>"
         return value
     if value is None or isinstance(value, (bool, float, str)):
         return value
@@ -96,10 +117,59 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
 
 
-class AuditLog:
-    """One writer for one log file.
+def lock_path(log_path) -> Path:
+    return Path(f"{log_path}.lock")
 
-    Without checkpoint_key nothing but the JSONL file is read or written. With a key, the
+
+def _take_writer_lock(log_path: Path) -> int:
+    """Lock PATH.lock for this writer without waiting. Return the open descriptor that holds the lock.
+
+    The lock belongs to the open file, so the operating system drops it when the process ends,
+    however it ends. A lock file left behind by a dead process is not a lock. The file itself
+    is never removed: deleting it while another process opens it would let two writers in.
+    """
+    path = lock_path(log_path)
+    descriptor = os.open(path, os.O_RDWR | os.O_CREAT, 0o644)
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            msvcrt.locking(descriptor, msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        os.close(descriptor)
+        if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EWOULDBLOCK):  # the three ways to say "held"
+            raise AuditConflictError(
+                f"audit log {log_path} is already open for writing: another process holds {path}. "
+                "Two writers would fork the hash chain. Stop the other one or use a different audit path."
+            ) from None
+        raise AuditConflictError(f"cannot lock {path} for audit log {log_path}: {exc}") from exc
+    return descriptor
+
+
+def _drop_writer_lock(descriptor: int) -> None:
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            os.lseek(descriptor, 0, os.SEEK_SET)
+            msvcrt.locking(descriptor, msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass  # closing the descriptor releases the lock as well
+    finally:
+        os.close(descriptor)
+
+
+class AuditLog:
+    """One writer for one log file, enforced by an exclusive lock on PATH.lock.
+
+    Opening raises AuditConflictError while another AuditLog, in this process or another,
+    holds the same log. close() releases the lock. So does the end of the process.
+
+    Without checkpoint_key nothing but the JSONL file and the lock file is touched. With a key, the
     signed checkpoint is rewritten after every append. Opening a log that already has records
     then requires a checkpoint that matches it: a log that was cut short, extended without
     the key or left without its checkpoint is refused, not signed again. Sign such a log on
@@ -110,17 +180,39 @@ class AuditLog:
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._count, self._head = scan(self.path) if self.path.exists() else (0, GENESIS)
-        self._checkpoint_key = None if checkpoint_key is None else _key_bytes(checkpoint_key)
-        self.checkpoint_path = None
-        if self._checkpoint_key is not None:
-            self.checkpoint_path = _checkpoint_target(self.path, checkpoint_path)
-            self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
-            if self._count or self.checkpoint_path.exists():
-                check_checkpoint(self._count, self._head, self._checkpoint_key, self.checkpoint_path)
+        # The lock comes first: the scan below must read a file no other writer is changing.
+        self._release = weakref.finalize(self, _drop_writer_lock, _take_writer_lock(self.path))
+        try:
+            data = self.path.read_bytes() if self.path.exists() else b""
+            self._count, self._head, self._size = 0, GENESIS, len(data)
+            for _, self._head in _verified_lines(data):
+                self._count += 1
+            self._checkpoint_key = None if checkpoint_key is None else _key_bytes(checkpoint_key)
+            self.checkpoint_path = None
+            if self._checkpoint_key is not None:
+                self.checkpoint_path = _checkpoint_target(self.path, checkpoint_path)
+                self.checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
+                if self._count or self.checkpoint_path.exists():
+                    check_checkpoint(self._count, self._head, self._checkpoint_key, self.checkpoint_path)
+        except BaseException:
+            self._release()  # a log that is refused must not stay locked
+            raise
+
+    def close(self) -> None:
+        """Release the writer lock. Later appends raise ValueError. Calling it again does nothing."""
+        with self._lock:
+            self._release()
+
+    def __enter__(self) -> AuditLog:
+        return self
+
+    def __exit__(self, *exc_info) -> None:
+        self.close()
 
     def append(self, record: dict) -> None:
         with self._lock:  # one writer at a time, so seq and prev_sha256 stay in step with the file
+            if not self._release.alive:
+                raise ValueError(f"audit log {self.path} is closed")
             entry = {
                 **_plain(record),
                 # Chain fields go last, so a record that carries the same keys cannot replace them.
@@ -128,15 +220,36 @@ class AuditLog:
                 "ts": _now(),
                 "prev_sha256": self._head,
             }
-            line = json.dumps(entry, sort_keys=True, allow_nan=False)
-            with open(self.path, "a", encoding="utf-8", newline="\n") as handle:
+            line = json.dumps(entry, sort_keys=True, allow_nan=False).encode("utf-8")
+            # Unbuffered: what write() reports is what reached the file, and nothing is left in a
+            # buffer that could still be written after a failure was already reported.
+            with open(self.path, "ab", buffering=0) as handle:
                 if self._count == 0 and self.checkpoint_path is not None:
                     _checkpoint_target(self.path, self.checkpoint_path)
-                handle.write(line + "\n")
-                handle.flush()
-                os.fsync(handle.fileno())
+                size = os.fstat(handle.fileno()).st_size
+                if size != self._size:
+                    # A program that ignores the lock wrote here, or an earlier write of this writer
+                    # failed half way and could not be undone. Appending now would fork the chain.
+                    raise AuditConflictError(
+                        f"audit log {self.path} is {size} bytes long, this writer left it at {self._size}: "
+                        "something else changed it. Nothing was appended."
+                    )
+                try:
+                    written = handle.write(line + b"\n")
+                    if written != len(line) + 1:
+                        raise OSError(f"short write to {self.path}: {written} of {len(line) + 1} bytes")
+                    os.fsync(handle.fileno())
+                except BaseException:
+                    # Take back a partial line, so the records before it still verify. If this fails
+                    # too, the length check above refuses every later append.
+                    try:
+                        handle.truncate(self._size)
+                    except OSError:
+                        pass
+                    raise
+            self._size += len(line) + 1
             self._count += 1
-            self._head = hashlib.sha256(line.encode("utf-8")).hexdigest()
+            self._head = hashlib.sha256(line).hexdigest()
             if self._checkpoint_key is not None:
                 _store_checkpoint(self.checkpoint_path, self._checkpoint_key, self._count, self._head)
 
@@ -167,7 +280,10 @@ def verified_read(path) -> tuple[list[dict], str]:
 
 
 def _verified_entries(path):
-    data = Path(path).read_bytes()
+    return _verified_lines(Path(path).read_bytes())
+
+
+def _verified_lines(data: bytes):
     if data and not data.endswith(b"\n"):
         raise ValueError("audit log does not end with a newline: the last record is incomplete")
     head = GENESIS

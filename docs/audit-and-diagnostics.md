@@ -18,7 +18,8 @@ Every line carries three chain fields added by `AuditLog.append()` (placed last 
 - `leg`: written just before each waypoint of an allowed `propose_inspection_grid`. Holds `tool`, `index` (0-based waypoint index), `verdict`, `rule`, `reason`, `sanitized_cmd`, and fresh `telemetry`.
 - `outcome`: written after an allowed command finishes or aborts. Holds `tool`, `status`, post-action `telemetry`, and optionally:
   - `legs_flown`: completed legs of an inspection grid.
-  - `abort_rule`: what stopped the command (`battery_floor`, `gps_fix`, etc. when a grid leg was denied; `flight_mode` or `armed_state` when the adapter observed a mode takeover or disarm; `adapter_error` for other execution errors).
+  - `abort_rule`: what stopped the command (`battery_floor`, `gps_fix`, etc. when a grid leg was denied; `flight_mode` or `armed_state` when the adapter observed a mode takeover or disarm; `adapter_error` for other execution errors; `audit_failure` when an audit record could not be written and the guard stopped the flight).
+  - `fallback_mode`: present when RTL was not confirmed and the guard tried `LAND`, `BRAKE` and `LOITER` in turn. Holds the confirmed mode, or `null` when none was accepted or a takeover ended the sequence.
   - `abort_trigger_telemetry`: telemetry snapshot that triggered the abort. When a takeover or disarm is seen in a `HEARTBEAT` during a move, this holds the six observed fields (`mode`, `armed`, and when a `GLOBAL_POSITION_INT` arrived in the same window, `north_m`, `east_m`, `alt_m`, `boot_ms`; otherwise `null`).
   - `abort_recheck_telemetry`: present when the trigger snapshot was missing or stale and the guard performed one follow-up telemetry read before deciding whether to command RTL.
 
@@ -29,7 +30,7 @@ Live fault-scenario runs (`scripts/run_sitl_fault_scenarios.py`) also append thr
 Every record is passed through `_plain()` before `json.dumps()` so a hostile or malformed proposal is still logged as a denial instead of raising:
 
 - `NaN`, `inf`, and `-inf` are stored by their Python `repr` string.
-- Integers with more digits than Python converts to text (more than 4300 digits by default) are stored as `<int of N bits>`.
+- Integers of more than 2048 bits (617 digits, under every interpreter print limit) are stored as `<integer of N bits, too large to record: sha256 of hex form ...>`, so two different oversized values still give different records.
 - Non-JSON objects are stored via `repr()`, or `<TypeName that cannot be printed: ExcType>` if `repr()` raises.
 - Circular references (including branching cycles) are abbreviated as `<cycle>`, and nesting deeper than 64 levels is cut off at depth 64 (`<nested deeper than 64 levels>`).
 
@@ -120,11 +121,15 @@ With a key, `verify` checks the hash chain first, then the checkpoint. It exits 
 - the HMAC does not match (wrong key or modified field),
 - the checkpoint file is missing, is not strict JSON, has extra/missing/wrongly typed fields, or has an unsupported `version`.
 
+### Single writer
+
+An `AuditLog` holds an exclusive operating system lock on `<audit_path>.lock` from the moment it opens until `close()` or the end of the process. A second `AuditLog` on the same log, in this process or another, is refused with `AuditConflictError`, and the server exits with a one-line error. Two writers would each keep their own `seq` and head hash and fork the chain for good. The operating system drops the lock when the process ends, so a stale lock file does not block a restart, and the lock file is never deleted. The lock is advisory: before every append the writer also checks that the file is exactly as long as it left it, and refuses to write when something else changed it. A write that fails part way is truncated back to the last complete record. Readers (`verify`, `scan`, `read`, diagnostics) take no lock.
+
 ### Startup check and crash recovery
 
 If a keyed `AuditLog` opens a log that already has records (or already has a checkpoint file), it verifies the existing log against the checkpoint before appending. It refuses to start on a truncated, extended, rewritten, or uncheckpointed log so that appending cannot silently overwrite evidence of tampering.
 
-If recording a grid leg fails, an allowed leg is not dispatched and a denied leg still runs the normal abort policy while surfacing the persistence failure. A pre-write failure can leave the log and checkpoint matching; a crash or checkpoint replacement failure (for example a Windows file lock while a reader holds the sidecar open) after writing a JSONL record leaves the log ahead of its checkpoint so the next keyed startup is refused. Inspect the log and re-sign its current intact state explicitly with `python -m sitl_mcp_guard.audit checkpoint PATH --key-file KEYFILE` before restarting.
+If any audit record cannot be written (a proposal, a grid leg or an outcome), nothing more is dispatched. The guard stops the flight the same way an abort does (RTL, then the `LAND`, `BRAKE`, `LOITER` fallback, unless the vehicle is disarmed or already in another mode), tries once to append an `outcome` with `abort_rule: "audit_failure"`, and raises `AuditWriteError` with what was done to the vehicle. When the failed record was itself the outcome of an abort or RTL, nothing more is commanded. A pre-write failure can leave the log and checkpoint matching; a crash or checkpoint replacement failure (for example a Windows file lock while a reader holds the sidecar open) after writing a JSONL record leaves the log ahead of its checkpoint so the next keyed startup is refused. Inspect the log and re-sign its current intact state explicitly with `python -m sitl_mcp_guard.audit checkpoint PATH --key-file KEYFILE` before restarting.
 
 ### What the checkpoint does not prevent
 

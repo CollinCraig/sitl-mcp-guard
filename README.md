@@ -147,6 +147,8 @@ Design points:
 - **Whole mission first, then each leg.** `propose_inspection_grid` checks every waypoint before flying. Before each leg, the guard reads fresh telemetry and re-gates the leg from the vehicle's measured position so a short arrival (up to 0.5 m) cannot stretch the next leg past `max_step_m`, and a health or mode change stops the grid.
 - **Observed takeovers suppress automatic RTL.** On abort, if the adapter directly observed a mode takeover or disarm (before transmitting or in a mid-move `HEARTBEAT`), or if between-leg telemetry reports a takeover or disarm even when position is missing, the guard sends no RTL. If telemetry is stale or missing and a follow-up read still leaves state unknown, or if the vehicle is armed and still in `GUIDED`, the guard commands RTL.
 - **RTL is never denied by the gate, but it cannot preempt a running call.** `trigger_rtl` passes the gate with any telemetry (including none) and any policy, yet it waits behind the guard lock until any in-flight move or active grid finishes (up to `max_waypoints`, default 20, at up to 120 s per move wait, roughly 40 minutes of move waits alone). Stopping a move mid-leg requires an independent mode switch on a second MAVLink link (as in fault case B).
+- **A refused RTL has a bounded fallback.** Copter refuses RTL without a position estimate, and a lost position is a common reason to stop. When the vehicle does not confirm RTL, in an abort or in `trigger_rtl`, the guard tries `LAND`, then `BRAKE`, then `LOITER`, once each: at most four mode commands, never a retry loop. Before each attempt it reads the vehicle again, and telemetry that shows a disarm or any mode other than `GUIDED` ends the sequence, so a failsafe that acted in the meantime is not overridden. The outcome names what was commanded, and `fallback_mode` is the confirmed mode or `null`.
+- **An audit write failure stops the flight.** When a record cannot be written (a full disk, a locked file, a checkpoint that cannot be replaced, a second writer), nothing more is executed. The guard stops the flight exactly as an abort does (RTL with the same fallback, unless the vehicle is disarmed or already in another mode), tries once to record that with `abort_rule` `audit_failure`, and the call ends with an `AuditWriteError` that says what was done with the vehicle. A vehicle is never left armed in `GUIDED` because the log failed.
 
 ## MCP tools
 
@@ -157,18 +159,19 @@ Design points:
 | `propose_takeoff(alt_m)` | yes | switch to `GUIDED`, arm, re-check health and fence, climb |
 | `propose_goto_ned(north_m, east_m, alt_m, speed_mps=2.0)` | yes | fly to one position relative to home (requires `GUIDED`) |
 | `propose_inspection_grid(waypoints, speed_mps=2.0)` | yes | fly a list of `{north_m, east_m, alt_m}` waypoints in order |
-| `trigger_rtl()` | always allowed | switch to `RTL` mode |
+| `trigger_rtl()` | always allowed | switch to `RTL` mode (fallback: `LAND`, `BRAKE`, `LOITER`) |
 
 Tool semantics:
 
 - **Abort metadata:** An aborted grid reports `legs_flown`, and aborts report `abort_rule` (the denying gate rule for a grid leg, `flight_mode` or `armed_state` for an observed takeover/disarm, or `adapter_error`; the older recorded fault case A transcript predates `abort_rule` on gate-denied legs). Trigger telemetry and post-abort telemetry are saved to the audit log.
 - **Strict argument types:** Top-level numeric parameters (`alt_m`, `north_m`, `east_m`, `speed_mps`) require JSON numbers (`StrictInt | StrictFloat`), and `waypoints` must be a list of JSON objects (`list[dict]`). Booleans, strings such as `"12"`, and non-object waypoints are rejected at the MCP schema layer (returning an MCP error and logging a `DENY` with `rejected_before_gate`). Bad numeric values inside a waypoint dict reach the gate and return a normal `DENY` with `non_finite` (calling `evaluate()` directly with a non-object waypoint denies as `malformed_command`).
-- **`trigger_rtl` returns on mode confirmation:** It returns `"outcome": "rtl_mode_confirmed"` as soon as the vehicle reports `RTL`, without waiting for landing. On SITL, poll `get_telemetry()` until `armed` is `false`. On `FakeVehicle`, `FakeVehicle.complete_rtl()` is a Python test helper only; an MCP stdio client using `--backend fake` cannot trigger landing and must restart the server after `trigger_rtl()`.
+- **Oversized numbers:** A number with more than 600 digits before its decimal point or exponent is replaced by a short string before the stdio message is parsed. Without that, the MCP SDK's JSON parser stops at 4300 digits and drops the whole message, with no reply and no audit record. With the replacement the call is answered and audited like any other bad value: `rejected_before_gate` for a top-level argument, `non_finite` inside a waypoint. If the oversized number is the request `id`, the reply carries the replacement string as its `id`.
+- **`trigger_rtl` returns on mode confirmation:** It returns `"outcome": "rtl_mode_confirmed"` as soon as the vehicle reports `RTL`, without waiting for landing. When RTL is not confirmed, the outcome starts with `RTL command FAILED` and names the fallback that was commanded, and `fallback_mode` is `"LAND"`, `"BRAKE"`, `"LOITER"` or `null`. On SITL, poll `get_telemetry()` until `armed` is `false`. On `FakeVehicle`, `FakeVehicle.complete_rtl()` is a Python test helper only; an MCP stdio client using `--backend fake` cannot trigger landing and must restart the server after `trigger_rtl()`.
 - **Serialized guard calls:** One lock covers `get_telemetry()`, every gated call (including all legs of a grid), and schema-rejection logging; `get_safety_policy()` reads the static policy without taking the lock. Calls cannot preempt an in-flight move, including `trigger_rtl`.
 
 ## Audit log and diagnostics
 
-Every proposal, grid leg, and outcome is appended to `audit.jsonl` with a per-line SHA-256 hash chain (`seq`, `ts`, `prev_sha256`). Values that Python cannot serialize as strict JSON under default settings (`NaN`, infinities, >4300-digit ints) are stored as short descriptions, circular references are abbreviated, and nesting past 64 levels is cut off so denials are always logged.
+Every proposal, grid leg, and outcome is appended to `audit.jsonl` with a per-line SHA-256 hash chain (`seq`, `ts`, `prev_sha256`). Values that cannot be stored as strict JSON (`NaN`, infinities, integers over 2048 bits, which are stored as their bit length and a SHA-256 of their hex form) are stored as short descriptions, circular references are abbreviated, and nesting past 64 levels is cut off so denials are always logged.
 
 ```bash
 # Verify an unsigned hash chain
@@ -192,9 +195,11 @@ python -m sitl_mcp_guard.diagnostics evidence/sitl-fault-scenarios-2026-12-04/C/
 
 See [docs/audit-and-diagnostics.md](docs/audit-and-diagnostics.md) for the full record schema, signed checkpoint format, key handling, crash recovery, threat model, and telemetry prompt export details.
 
+One writer per log. A server holds an exclusive operating system lock on `audit.jsonl.lock` (the audit path plus `.lock`) for as long as it runs, and a second server started on the same audit path exits at once with a one-line error and writes nothing. The operating system drops the lock when the process ends, so a lock file left by a crash does not block the next start. The lock is advisory, so every append also checks that the file is exactly as long as this writer left it and refuses to write when it is not. A write that fails part way is taken back to the end of the last complete record.
+
 ## Verification
 
-CI runs `python -m pytest -q` on Python 3.11 and 3.12 (`scripts/mutation_check.py` and live SITL wrappers are run locally).
+CI runs `python -m pytest -q` on Linux and Windows with Python 3.10 to 3.13, plus the mutation check and `audit verify` on every recorded evidence log. The live SITL wrappers are run locally.
 
 | Check | Scope | Command |
 |---|---|---|
@@ -203,8 +208,9 @@ CI runs `python -m pytest -q` on Python 3.11 and 3.12 (`scripts/mutation_check.p
 | SITL adapter tests | `SitlMavlinkVehicle` over a fake MAVLink link | `python -m pytest tests/test_sitl_mavlink_offline.py` |
 | Diagnostics and fault replay | Timeline diffing, triage export, recorded fault evidence replay | `python -m pytest tests/test_diagnostics.py tests/test_fault_scenarios.py` |
 | Signed audit checkpoint | HMAC signing, verification, key loading, crash recovery, tamper cases | `python -m pytest tests/test_audit_checkpoint.py` |
+| Audit hardening regressions | Stop on audit write failure, oversized integers, single-writer lock, RTL fallback chain | `python -m pytest tests/test_audit_hardening.py` |
 | Property tests (Hypothesis) | Independent gate model, audit/checkpoint tampering, guard invariants (39 properties) | `python -m pytest tests/test_properties.py` |
-| Full offline test suite | All offline unit, adapter, replay, checkpoint, and property tests | `python -m pytest` |
+| Full offline test suite | All offline unit, adapter, replay, checkpoint, hardening, and property tests | `python -m pytest` |
 | Gate mutation check | 81 hand-written single-check mutants injected into `safety_gate.py` | `python scripts/mutation_check.py` (or `--all-tests`) |
 | Live ArduPilot SITL smoke test | Recorded PASS (14/14 checks on `45c1055`, Copter 4.7.2) | `bash scripts/run_sitl_smoke.sh OUT_DIR` |
 | Live ArduPilot SITL fault scenarios | Recorded PASS (cases A, B, C, Copter 4.7.2, 2026-12-04) | `bash scripts/run_sitl_fault_scenarios.sh OUT_DIR` |
@@ -237,7 +243,10 @@ See [docs/sitl-verification.md](docs/sitl-verification.md) for Linux/WSL runner 
 - Guard calls (`get_telemetry()` and gated tools) are serialized behind one lock and cannot preempt an in-flight move, not even `trigger_rtl` (`get_safety_policy()` bypasses the lock). A grid holds the lock across all legs (up to `max_waypoints`, default 20, with up to 120 s per move wait), plus telemetry reads, abort handling, and any queued calls ahead of it.
 - A very slow leg that cannot finish within the 120 s move timeout is aborted even though the gate allowed it (for example 40 m at 0.1 m/s).
 - Battery, EKF, GPS, and telemetry freshness are re-checked between legs, not mid-leg. During a move, the adapter watches `HEARTBEAT` only for disarm or mode change.
-- If recording a grid leg to the audit log or checkpoint fails (for example a Windows file lock while a reader holds the sidecar open), an allowed leg is not dispatched and the exception propagates, while a denied leg still runs the normal abort policy before surfacing the failure. A pre-write failure leaves the log and checkpoint matching; a checkpoint replacement failure leaves the log ahead until re-signed.
+- If recording to the audit log or checkpoint fails (for example a Windows file lock while a reader holds the sidecar open), nothing more is dispatched, the flight is stopped as in an abort, and the call raises `AuditWriteError`. A pre-write failure leaves the log and checkpoint matching; a checkpoint replacement failure leaves the log ahead until re-signed.
+- The RTL fallback and the stop after an audit write failure are tested on the fake vehicle and on a fake MAVLink link, not flown on SITL. A refused request fails at once. In the worst case, when every mode request is accepted but never confirmed, the four attempts take about 40 s on the SITL adapter before the guard reports that nothing was accepted, and the vehicle is then still in `GUIDED`.
+- After `BRAKE` or `LOITER` the vehicle is holding, not landing. Both need a position estimate, so they do not help when RTL was refused for lack of one. `LAND` is the fallback that matters.
+- The audit writer lock is advisory and depends on the file system supporting locks. Where the lock cannot be taken, the server refuses to start.
 - The gate guards calls routed through this MCP server only; it cannot stop another process (or an agent with local shell access) from opening a direct MAVLink link to loopback.
 - One vehicle, one client, no authentication. Stdio trusts whoever spawned the server.
 
@@ -245,15 +254,16 @@ See [docs/sitl-verification.md](docs/sitl-verification.md) for Linux/WSL runner 
 
 ```text
 src/sitl_mcp_guard/safety_gate.py        the gate (read this first)
-src/sitl_mcp_guard/guard.py              gate -> audit -> execute, per-leg checks, abort handling
-src/sitl_mcp_guard/audit.py              hash-chained JSONL log, verifier, optional HMAC-SHA256 checkpoint
+src/sitl_mcp_guard/guard.py              gate -> audit -> execute, per-leg checks, abort, RTL fallback, stop on audit failure
+src/sitl_mcp_guard/audit.py              hash-chained JSONL log, single-writer lock, verifier, optional HMAC-SHA256 checkpoint
 src/sitl_mcp_guard/diagnostics.py        verified audit timeline and telemetry prompt packet export
 src/sitl_mcp_guard/server.py             MCP tools, policy loading, CLI
 src/sitl_mcp_guard/adapters/             fake_vehicle.py, sitl_mavlink.py, loopback check
 docs/audit-and-diagnostics.md            audit schema, signed checkpoint spec, diagnostics reference
 docs/sitl-verification.md                offline/live SITL test guide, provenance, property test findings
 examples/policy-tight.json               example custom SafetyPolicy JSON file
-tests/                                   gate, MCP, adapter, checkpoint, diagnostics, replay, and property tests
+tests/                                   gate, MCP, adapter, checkpoint, hardening, diagnostics, replay, and property tests
+.github/workflows/ci.yml                 tests on Linux and Windows, mutation check, verification of every evidence log
 scripts/mutation_check.py                hand-written single-check mutant suite for safety_gate.py
 scripts/sitl_smoke_test.py               smoke test against a running SITL
 scripts/run_sitl_smoke.sh                starts SITL in a private network namespace, runs smoke test
