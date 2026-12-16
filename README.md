@@ -157,17 +157,20 @@ Abort metadata, argument types and RTL behavior: [REFERENCE](docs/REFERENCE.md#m
 
 ## Verified so far
 
-**Offline.** 917 tests pass, including 39 Hypothesis property tests, and
-the mutation check catches 81 of 81 hand-written gate mutants (local run,
-2026-12-16). CI runs the suite on Linux and Windows with Python 3.10 to
-3.13, plus the mutation check and a hash-chain check of every recorded
-audit log.
+There are two levels of evidence here, and they cover different code.
+
+**Offline model.** The test suite runs against the fake vehicle, with no
+simulator. It includes Hypothesis property tests that restate the gate's
+rules independently, and a mutation check that weakens one gate check at a
+time and expects a test to fail each time. CI runs both on Linux and Windows
+with Python 3.10 to 3.13, plus a hash-chain check of every recorded audit
+log.
 
 **Live Copter SITL, recorded 2026-12-04** on ArduPilot 4.7.2 (`fb773567`):
 
-- Smoke test passed 14 of 14 checks on commit `45c1055`: takeoff, a 2-point
-  grid with both legs gated, a geofence denial, an altitude denial, RTL
-  confirmed in flight, then a `flight_mode` denial during RTL.
+- The smoke test on commit `45c1055` passed: takeoff, a 2-point grid with
+  both legs gated, a geofence denial, an altitude denial, RTL confirmed in
+  flight, then a `flight_mode` denial during RTL.
 - Three fault flights, replayed from their audit logs by
   `tests/test_fault_scenarios.py`:
 

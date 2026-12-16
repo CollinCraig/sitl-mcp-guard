@@ -6,12 +6,11 @@
   Every number comes from the repo:
     - 5.54 m/s peak: evidence/sitl-smoke-try1-speed-bug/summary.json (FAIL)
     - 3.08 m/s peak: evidence/sitl-smoke-2026-12-04/summary.json (command-ordering fix)
-    - 14 of 14 checks: evidence/sitl-smoke-2026-12-04-final/summary.json (commit 45c1055)
+    - final smoke PASS: evidence/sitl-smoke-2026-12-04-final/summary.json (commit 45c1055)
     - denials (geofence, altitude_bounds, flight_mode): the same final smoke summary
     - gps_fix 6 -> 1 and fault cases A, B, C: evidence/sitl-fault-scenarios-2026-12-04/*/summary.json
-    - test and mutant counts: local run of `python -m pytest` and
-      `python scripts/mutation_check.py` on 2026-12-16
-    - 39 properties: tests/test_properties.py (39 @given tests)
+    - offline suite and mutation check: `python -m pytest` and
+      `python scripts/mutation_check.py`
 
   Render at 1400x720, 2x scale:
 
@@ -117,7 +116,7 @@
       <div>
         <div class="label">Live SITL smoke test</div>
         <div class="big">PASS</div>
-        <div class="note">14 of 14 checks, Copter 4.7.2</div>
+        <div class="note">Copter 4.7.2, recorded 2026-12-04</div>
       </div>
     </div>
   </header>
@@ -169,24 +168,24 @@
     </div>
     <div class="card green">
       <div class="label">Live SITL fault scenarios</div>
-      <div class="value">3 of 3 <small>pass</small></div>
+      <div class="value">3 <small>fault flights</small></div>
       <div class="detail"><b>Low battery, pilot takeover, GPS loss.</b> Each stopped by a named rule.</div>
     </div>
     <div class="card blue">
-      <div class="label">Offline test suite</div>
-      <div class="value">917 <small>passed</small></div>
-      <div class="detail">Includes 39 Hypothesis properties. CI on Linux and Windows, Python 3.10 to 3.13.</div>
+      <div class="label">Offline model</div>
+      <div class="value">Fake vehicle <small>no simulator</small></div>
+      <div class="detail">Property tests restate the gate rules. CI on Linux and Windows, Python 3.10 to 3.13.</div>
     </div>
     <div class="card green">
       <div class="label">Gate mutation check</div>
-      <div class="value">81 of 81 <small>caught</small></div>
-      <div class="detail">Hand-written single-check mutants of <span class="mono">safety_gate.py</span>. Each must fail a test.</div>
+      <div class="value">Each check <small>pinned</small></div>
+      <div class="detail">Weaken any single check in <span class="mono">safety_gate.py</span> and a test must fail.</div>
     </div>
   </section>
 
   <footer>
     Live runs recorded 2026-12-04 on ArduPilot Copter 4.7.2 (<span class="mono">fb773567</span>) SITL; later hardening is verified by the offline suite only.
-    Test and mutant counts from a local run on 2026-12-16 (Windows 11, Python 3.13). Simulator and offline fake vehicle only, a prototype, not flown on physical hardware.
+    Simulator and offline fake vehicle only, a prototype, not flown on physical hardware.
     Evidence: <span class="mono">evidence/sitl-smoke-try1-speed-bug</span>, <span class="mono">evidence/sitl-smoke-2026-12-04</span>, <span class="mono">evidence/sitl-smoke-2026-12-04-final</span>, <span class="mono">evidence/sitl-fault-scenarios-2026-12-04</span>
   </footer>
 </body>
