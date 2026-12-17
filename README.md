@@ -1,4 +1,4 @@
-# sitl-mcp-guard
+# Command Safety Gate (sitl-mcp-guard)
 
 [![CI](https://github.com/CollinCraig/sitl-mcp-guard/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/CollinCraig/sitl-mcp-guard/actions/workflows/ci.yml)
 
