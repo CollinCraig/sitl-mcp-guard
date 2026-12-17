@@ -12,9 +12,8 @@ Every decision comes back as `verdict`, `rule` and `reason`, so the agent
 knows exactly why it was told no. Every proposal, grid leg and outcome is
 written to a hash-chained JSONL audit log.
 
-**Scope.** ArduPilot Copter SITL and an offline fake vehicle only. Nothing
-here has flown on physical hardware, and it does not replace the autopilot's
-own failsafes or geofence. It is a prototype.
+It runs against ArduPilot Copter SITL or an offline fake vehicle, alongside
+the autopilot's own failsafes and geofence.
 
 ## What live SITL caught
 

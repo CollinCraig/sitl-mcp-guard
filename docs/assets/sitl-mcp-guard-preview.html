@@ -1,22 +1,20 @@
 <!DOCTYPE html>
 <!--
-  Source for docs/assets/sitl-mcp-guard-preview.png. Same visual family as
-  mavguard-rs/docs/assets/mavguard-preview.html.
+  Source for docs/assets/sitl-mcp-guard-preview.png. Same card family as
+  arduino-hil-bench/docs/assets/arduino-hil-bench-preview.png.
 
-  Every number comes from the repo:
-    - 5.54 m/s peak: evidence/sitl-smoke-try1-speed-bug/summary.json (FAIL)
-    - 3.08 m/s peak: evidence/sitl-smoke-2026-12-04/summary.json (command-ordering fix)
-    - final smoke PASS: evidence/sitl-smoke-2026-12-04-final/summary.json (commit 45c1055)
-    - denials (geofence, altitude_bounds, flight_mode): the same final smoke summary
-    - gps_fix 6 -> 1 and fault cases A, B, C: evidence/sitl-fault-scenarios-2026-12-04/*/summary.json
-    - offline suite and mutation check: `python -m pytest` and
-      `python scripts/mutation_check.py`
+  Every claim comes from the repo:
+    - tools and gate rules: src/sitl_mcp_guard/safety_gate.py, README.md
+    - live SITL rows and speed fix: evidence/sitl-smoke-*, evidence/sitl-fault-scenarios-2026-12-04
+    - mutation check and CI matrix: README.md, .github/workflows/ci.yml
 
-  Render at 1400x720, 2x scale:
+  Render at 1280x620, 1.5x scale, from the repository root:
 
-    chrome --headless=new --hide-scrollbars --force-device-scale-factor=2 \
-      --window-size=1400,720 --screenshot=docs/assets/sitl-mcp-guard-preview.png \
+    chrome --headless=new --hide-scrollbars --force-device-scale-factor=1.5 \
+      --window-size=1280,620 --screenshot=docs/assets/sitl-mcp-guard-preview.png \
       docs/assets/sitl-mcp-guard-preview.html
+
+  Then re-save the PNG with Pillow so it holds only IHDR, IDAT and IEND.
 -->
 <html lang="en">
 <head>
@@ -24,84 +22,75 @@
 <title>sitl-mcp-guard preview</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  html, body { width: 1400px; height: 720px; overflow: hidden; }
+  html, body { width: 1280px; height: 620px; overflow: hidden; }
   body {
-    background: #0b0b0b;
-    color: #e8e8e8;
+    background: #0b0d11; color: #e6edf3;
     font-family: "Segoe UI", "Inter", system-ui, sans-serif;
     padding: 34px 36px 0;
   }
   .mono { font-family: "Cascadia Mono", "Consolas", monospace; }
-  .muted { color: #a3a3a3; }
-  .dim { color: #7a7a7a; }
-
-  header { display: flex; justify-content: space-between; align-items: flex-start; }
-  h1 { font-size: 36px; font-weight: 700; letter-spacing: -0.3px; }
-  .sub { margin-top: 6px; font-size: 16px; color: #b5b5b5; }
-  .cmd { margin-top: 8px; font-size: 13.5px; color: #8fb8ff; }
-
-  .verdict {
-    display: flex; align-items: center; gap: 16px;
-    background: #161616; border: 1px solid #2e2e2e; border-radius: 12px;
-    padding: 12px 22px 12px 18px;
+  header { display: flex; justify-content: space-between; align-items: flex-start; gap: 24px; }
+  h1 { font-size: 40px; font-weight: 800; letter-spacing: -0.8px; line-height: 1.05; }
+  .sub { margin-top: 10px; font-size: 16px; color: #c5cedb; white-space: nowrap; }
+  .cmd { margin-top: 9px; font-size: 13.5px; color: #79a7ff; white-space: nowrap; }
+  .stack {
+    background: #13161c; border: 1px solid #262b33; border-radius: 12px;
+    padding: 14px 20px 12px; text-align: right; flex: none;
   }
-  .verdict .tick { color: #22c55e; font-size: 34px; font-weight: 700; line-height: 1; }
-  .label { font-size: 11.5px; letter-spacing: 1.4px; text-transform: uppercase; color: #a3a3a3; }
-  .verdict .big { font-size: 28px; font-weight: 700; line-height: 1.1; }
-  .verdict .note { font-size: 12.5px; color: #a3a3a3; white-space: nowrap; }
-
-  hr { border: 0; border-top: 1px solid #262626; margin: 22px 0 22px; }
+  .stack .label { color: #3b82f6; }
+  .stack .big { font-size: 19px; font-weight: 800; margin-top: 3px; white-space: nowrap; }
+  .stack .note { font-size: 12px; color: #9aa4b2; margin-top: 3px; white-space: nowrap; }
+  .label { font-size: 10.5px; font-weight: 700; letter-spacing: 1.3px; text-transform: uppercase; color: #9aa4b2; }
 
   .card {
-    background: #171717; border: 1px solid #2c2c2c; border-radius: 12px;
+    background: #12151b; border: 1px solid #262b33; border-radius: 12px;
     position: relative; overflow: hidden;
   }
-  .card::before {
-    content: ""; position: absolute; left: 0; right: 0; top: 0; height: 3px;
-    background: var(--accent, #3a3a3a);
+  .card::before { content: ""; position: absolute; left: 0; right: 0; top: 0; height: 3px; background: var(--accent); }
+  .blue { --accent: #3b82f6; } .teal { --accent: #14b8a6; } .green { --accent: #22c55e; }
+
+  .flow {
+    display: grid; grid-template-columns: 279px 27px 1fr 27px 279px;
+    margin-top: 28px; height: 292px;
   }
-  .red { --accent: #ef4444; }
-  .green { --accent: #22c55e; }
-  .blue { --accent: #3b82f6; }
-  .amber { --accent: #f59e0b; }
+  .flow .card { padding: 22px 19px 16px; }
+  .arrow { display: flex; align-items: center; justify-content: center; color: #6e7681; font-size: 15px; }
+  .title { font-size: 20px; font-weight: 700; margin: 9px 0 12px; white-space: nowrap; }
+  .list { font-size: 13.5px; color: #c5cedb; line-height: 1.75; }
+  .list .mono { font-size: 12.5px; color: #c5cedb; }
+  .list b { color: #e6edf3; font-weight: 600; }
+  .list .dim { color: #8b949e; }
 
-  .flow { display: grid; grid-template-columns: 250px 40px 1fr 40px 250px; align-items: stretch; }
-  .flow .card { padding: 18px 18px 16px; }
-  .arrow { display: flex; align-items: center; justify-content: center; color: #6b6b6b; font-size: 22px; }
-  .node-title { font-size: 21px; font-weight: 700; margin: 6px 0 8px; }
-  .node-list { font-size: 13.5px; color: #b5b5b5; line-height: 1.6; }
-  .node-list .mono { font-size: 12.5px; }
-
-  .guard-head { display: flex; justify-content: space-between; align-items: baseline; }
-  .stages { font-size: 12.5px; color: #9a9a9a; }
-  .stages .mono { font-size: 12px; color: #b5b5b5; }
-  .rows { margin-top: 8px; }
+  .gate-head { display: flex; justify-content: space-between; align-items: baseline; }
+  .meta { font-size: 11.5px; color: #9aa4b2; white-space: nowrap; }
+  .rows { margin-top: -2px; }
   .row {
-    display: grid; grid-template-columns: 1fr 150px 72px; align-items: center;
-    padding: 7px 0; border-top: 1px solid #262626; font-size: 13.5px;
+    display: grid; grid-template-columns: 1fr auto auto; gap: 14px; align-items: center;
+    min-height: 38px; padding: 5px 0; border-top: 1px solid #222731; font-size: 13.5px; color: #dbe2ea;
   }
   .row:first-child { border-top: 0; }
-  .row .rule { font-family: "Cascadia Mono", "Consolas", monospace; font-size: 12.5px; color: #a3a3a3; justify-self: end; padding-right: 12px; }
+  .row .rule { font-size: 12px; color: #9aa4b2; text-align: right; }
+  .row .mono { font-size: 12.5px; }
+  .row .dim { color: #8b949e; }
+  .row .second { display: block; font-size: 11.5px; color: #8b949e; margin-top: 1px; }
   .pill {
-    justify-self: end; font-size: 11.5px; font-weight: 700; letter-spacing: 0.6px;
+    justify-self: end; font-family: "Cascadia Mono", "Consolas", monospace;
+    font-size: 11px; font-weight: 700; letter-spacing: 0.3px;
     border-radius: 999px; padding: 3px 10px; border: 1px solid; white-space: nowrap;
   }
-  .p-red { color: #f87171; border-color: #7f1d1d; background: #1f1111; }
-  .p-amber { color: #fbbf24; border-color: #78350f; background: #1f1709; }
-  .p-green { color: #4ade80; border-color: #14532d; background: #0f1d13; }
+  .p-red { color: #f87171; border-color: #6b2228; background: #2a1a1f; }
+  .p-amber { color: #fbbf24; border-color: #6b4a12; background: #261f10; }
+  .p-blue { color: #60a5fa; border-color: #1e3f73; background: #111c2e; }
+  .p-green { color: #4ade80; border-color: #1c5a33; background: #10231a; }
 
-  .stats { display: grid; grid-template-columns: repeat(4, 1fr); gap: 16px; margin-top: 22px; }
-  .stats .card { padding: 16px 18px 14px; }
-  .value { font-size: 30px; font-weight: 700; margin: 6px 0 4px; letter-spacing: -0.3px; }
-  .value small { font-size: 15px; font-weight: 600; color: #b5b5b5; letter-spacing: 0; }
-  .detail { font-size: 13px; color: #a3a3a3; line-height: 1.45; }
-  .detail b { color: #e8e8e8; font-weight: 600; }
-  .detail .mono { font-size: 12px; color: #d4d4d4; }
-
-  footer {
-    margin-top: 20px; font-size: 12px; line-height: 1.5; color: #8a8a8a;
-  }
-  footer .mono { font-size: 11.5px; color: #a3a3a3; }
+  .dense .title { margin: 7px 0 6px; }
+  .dense .row { min-height: 31px; padding: 2px 0; }
+  .bottom { display: grid; grid-template-columns: repeat(3, 1fr); gap: 14px; margin-top: 28px; }
+  .bottom .card { padding: 22px 19px 16px; height: 117px; }
+  .bottom .head { font-size: 16.5px; font-weight: 700; margin: 8px 0 7px; white-space: nowrap; }
+  .bottom .desc { font-size: 13px; color: #b9c2cf; line-height: 1.45; }
+  .bottom .desc b { color: #e6edf3; font-weight: 600; }
+  .bottom .desc .mono { font-size: 12px; }
 </style>
 </head>
 <body>
@@ -111,82 +100,15 @@
       <div class="sub">Safety-gated MCP server: an agent proposes, a pure Python gate decides, ArduPilot Copter SITL flies.</div>
       <div class="cmd mono">$ python -m sitl_mcp_guard.server --backend fake</div>
     </div>
-    <div class="verdict">
-      <div class="tick">&#10003;</div>
-      <div>
-        <div class="label">Live SITL smoke test</div>
-        <div class="big">PASS</div>
-        <div class="note">Copter 4.7.2, recorded 2026-12-04</div>
-      </div>
-    </div>
+    <div class="stack"><div class="label">Agent stack</div><div class="big">MCP &middot; Python &middot; pymavlink</div><div class="note">ArduPilot Copter 4.7.2 SITL &middot; fake vehicle</div></div>
   </header>
-
-  <hr>
-
   <section class="flow">
-    <div class="card red">
-      <div class="label">Untrusted</div>
-      <div class="node-title">MCP agent</div>
-      <div class="node-list">
-        <span class="mono">propose_takeoff</span><br>
-        <span class="mono">propose_goto_ned</span><br>
-        <span class="mono">propose_inspection_grid</span><br>
-        <span class="mono">trigger_rtl</span><br>
-        <span class="dim">MCP over stdio, no raw MAVLink</span>
-      </div>
-    </div>
-    <div class="arrow">&#10140;</div>
-    <div class="card blue">
-      <div class="guard-head">
-        <div>
-          <div class="label">Safety gate</div>
-          <div class="node-title">sitl-mcp-guard</div>
-        </div>
-        <div class="stages"><span class="mono">safety_gate.py</span> &rarr; <span class="mono">guard.py</span> &rarr; hash-chained JSONL audit</div>
-      </div>
-      <div class="rows">
-        <div class="row"><span>Goto 200 m from home <span class="dim">(fence 50 m)</span></span><span class="rule">geofence</span><span class="pill p-red">DENY</span></div>
-        <div class="row"><span>Grid waypoint at 80 m <span class="dim">(altitude 2 to 30 m)</span></span><span class="rule">altitude_bounds</span><span class="pill p-red">DENY</span></div>
-        <div class="row"><span>Goto while the vehicle is in RTL</span><span class="rule">flight_mode</span><span class="pill p-red">DENY</span></div>
-        <div class="row"><span>GPS fix dropped 6 to 1, EKF still healthy</span><span class="rule">gps_fix</span><span class="pill p-red">DENY</span></div>
-        <div class="row"><span>2-point grid at 3.0 m/s, each leg re-gated</span><span class="rule">ok</span><span class="pill p-green">ALLOW</span></div>
-      </div>
-    </div>
-    <div class="arrow">&#10140;</div>
-    <div class="card green">
-      <div class="label">Simulated vehicle</div>
-      <div class="node-title">Copter SITL</div>
-      <div class="node-list">ArduPilot 4.7.2<br><span class="mono">pymavlink</span>, loopback only<br>or the offline fake vehicle<br><span class="dim">not flown on hardware</span></div>
-    </div>
+    <div class="card blue"><div class="label">Untrusted</div><div class="title">MCP agent</div><div class="list"><span class="mono">propose_takeoff</span><br><span class="mono">propose_goto_ned</span><br><span class="mono">propose_inspection_grid</span><br><span class="mono">trigger_rtl</span><br><span class="dim">MCP over stdio, no raw MAVLink</span></div></div>
+    <div class="arrow mono">-&gt;</div>
+    <div class="card teal"><div class="gate-head"><div class="label">Safety gate</div><div class="meta"><span class="mono">safety_gate.py</span> -&gt; <span class="mono">guard.py</span> -&gt; JSONL audit</div></div><div class="title">sitl-mcp-guard</div><div class="rows"><div class="row"><span>Goto 200 m from home <span class="dim">(fence 50 m)</span></span><span class="rule mono">geofence</span><span class="pill p-red">DENY</span></div><div class="row"><span>Grid waypoint at 80 m <span class="dim">(altitude 2 to 30 m)</span></span><span class="rule mono">altitude_bounds</span><span class="pill p-red">DENY</span></div><div class="row"><span>Goto while the vehicle is in RTL</span><span class="rule mono">flight_mode</span><span class="pill p-red">DENY</span></div><div class="row"><span>GPS fix dropped 6 to 1, EKF still healthy</span><span class="rule mono">gps_fix</span><span class="pill p-red">DENY</span></div><div class="row"><span>2-point grid at 3.0 m/s, each leg re-gated</span><span class="rule mono">ok</span><span class="pill p-green">ALLOW</span></div></div></div>
+    <div class="arrow mono">-&gt;</div>
+    <div class="card green"><div class="label">Simulated vehicle</div><div class="title">Copter SITL</div><div class="list">ArduPilot Copter 4.7.2<br><span class="mono">pymavlink</span>, loopback only<br>or the offline fake vehicle</div></div>
   </section>
-
-  <section class="stats">
-    <div class="card amber">
-      <div class="label">Bug caught on live SITL</div>
-      <div class="value">5.54 &rarr; 3.08 <small>m/s peak</small></div>
-      <div class="detail">On a 3.0 m/s leg. Fix: send <span class="mono">DO_CHANGE_SPEED</span> after the position target.</div>
-    </div>
-    <div class="card green">
-      <div class="label">Live SITL fault scenarios</div>
-      <div class="value">3 <small>fault flights</small></div>
-      <div class="detail"><b>Low battery, pilot takeover, GPS loss.</b> Each stopped by a named rule.</div>
-    </div>
-    <div class="card blue">
-      <div class="label">Offline model</div>
-      <div class="value">Fake vehicle <small>no simulator</small></div>
-      <div class="detail">Property tests restate the gate rules. CI on Linux and Windows, Python 3.10 to 3.13.</div>
-    </div>
-    <div class="card green">
-      <div class="label">Gate mutation check</div>
-      <div class="value">Each check <small>pinned</small></div>
-      <div class="detail">Weaken any single check in <span class="mono">safety_gate.py</span> and a test must fail.</div>
-    </div>
-  </section>
-
-  <footer>
-    Live runs recorded 2026-12-04 on ArduPilot Copter 4.7.2 (<span class="mono">fb773567</span>) SITL; later hardening is verified by the offline suite only.
-    Simulator and offline fake vehicle only, a prototype, not flown on physical hardware.
-    Evidence: <span class="mono">evidence/sitl-smoke-try1-speed-bug</span>, <span class="mono">evidence/sitl-smoke-2026-12-04</span>, <span class="mono">evidence/sitl-smoke-2026-12-04-final</span>, <span class="mono">evidence/sitl-fault-scenarios-2026-12-04</span>
-  </footer>
+  <section class="bottom"><div class="card blue"><div class="label">Caught on live SITL</div><div class="head">Speed cap held after a reorder</div><div class="desc">Copter overshot a 3.0 m/s leg until <span class="mono">DO_CHANGE_SPEED</span> moved after the position target. A test pins the order.</div></div><div class="card teal"><div class="label">Live SITL fault flights</div><div class="head">Low battery, pilot takeover, GPS loss</div><div class="desc">Each fault flight was <b>stopped by a named gate rule</b>, with the reason returned to the agent.</div></div><div class="card green"><div class="label">Gate mutation check</div><div class="head">Every check pinned by a test</div><div class="desc">Weaken any single check in <span class="mono">safety_gate.py</span> and a test must fail. CI on Linux and Windows.</div></div></section>
 </body>
 </html>
