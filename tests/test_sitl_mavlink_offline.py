@@ -723,11 +723,82 @@ def test_a_takeoff_that_finds_the_link_busy_has_sent_nothing_and_commands_nothin
 
     vehicle.telemetry = telemetry
     answer = guard.propose("propose_takeoff", {"type": "takeoff", "alt_m": 10.0})
-    assert answer["outcome"].startswith("aborted, no RTL sent: takeoff stopped before sending: link too busy")
+    assert answer["outcome"].startswith("aborted, no RTL sent: takeoff stopped before sending, nothing transmitted: ")
+    assert "link too busy" in answer["outcome"]
     link.flood = False
     link.armed, link.custom_mode = True, MODES["GUIDED"]  # somebody else takes off
     guard.client_gone()
     assert link.sent == []
+
+
+def fail_from_the_first_command_on(vehicle, link, breaks) -> None:
+    """After both checks of a takeoff, run breaks(link). Every telemetry read after those two fails."""
+    read, reads = vehicle.telemetry, []
+
+    def telemetry():
+        reads.append(None)
+        if len(reads) > 2:
+            raise TimeoutError("link lost")
+        state = read()
+        if len(reads) == 2:
+            breaks(link)
+        return state
+
+    vehicle.telemetry = telemetry
+
+
+def closed(*args, **kwargs):
+    raise ConnectionError("the simulator closed the MAVLink connection")
+
+
+def test_a_link_lost_before_the_first_command_of_a_takeoff_commands_nothing(vehicle, link, tmp_path):
+    guard, records = guarded(vehicle, tmp_path)
+    link.sent.clear()
+    fail_from_the_first_command_on(vehicle, link, lambda link: setattr(link, "recv_match", closed))
+    answer = guard.propose("propose_takeoff", {"type": "takeoff", "alt_m": 10.0})
+    assert answer["outcome"].startswith("aborted, no RTL sent: takeoff stopped before sending, nothing transmitted: ConnectionError")
+    assert records()[-1]["abort_trigger_telemetry"]["armed"] is False
+    del link.recv_match  # the link is back, with somebody else's flight on it
+    link.armed, link.custom_mode = True, MODES["GUIDED"]
+    guard.client_gone()
+    assert link.sent == []
+
+
+def test_a_link_lost_while_the_first_command_is_sent_still_ends_in_rtl(vehicle, link, tmp_path):
+    guard, _ = guarded(vehicle, tmp_path)
+    link.sent.clear()
+    send = link.command_long_send
+
+    def send_once_and_fail(*args):
+        del link.command_long_send
+        send(*args)
+        closed()
+
+    fail_from_the_first_command_on(vehicle, link, lambda link: setattr(link, "command_long_send", send_once_and_fail))
+    answer = guard.propose("propose_takeoff", {"type": "takeoff", "alt_m": 10.0})
+    assert answer["outcome"].startswith("aborted, RTL commanded (adapter error: ConnectionError")
+    assert link.commands() == [SET_MODE, SET_MODE] and link.custom_mode == MODES["RTL"]
+
+
+@pytest.mark.parametrize("confirmed", [True, False])
+def test_a_confirmed_disarm_is_not_forgotten_when_the_next_read_fails(vehicle, link, tmp_path, confirmed):
+    guard, records = guarded(vehicle, tmp_path)
+    link.sent.clear()
+    lag = 0 if confirmed else 10**6  # unconfirmed: the vehicle accepts the disarm and keeps reporting armed
+    link.after[ARM] = lambda: (setattr(link, "battery", 10), setattr(link, "disarm_lag", lag))
+    on_read(vehicle, 4, lambda: (lose(vehicle), vehicle.telemetry()))  # gate, last look, after arming, then lost
+    answer = guard.propose("propose_takeoff", {"type": "takeoff", "alt_m": 10.0})
+    assert "no climb commanded: battery_floor" in answer["outcome"]
+    if confirmed:
+        assert answer["outcome"].startswith("aborted, no RTL sent: ") and answer["abort_rule"] == "armed_state"
+        assert records()[-1]["abort_trigger_telemetry"] == {
+            "mode": "GUIDED", "armed": False, "north_m": None, "east_m": None, "alt_m": None, "boot_ms": None,
+        }
+        guard.client_gone()
+        assert link.commands() == [SET_MODE, ARM, ARM]
+    else:
+        assert answer["outcome"].startswith("aborted, RTL commanded (adapter error: RuntimeError")
+        assert link.commands() == [SET_MODE, ARM, ARM, SET_MODE]
 
 
 @pytest.mark.parametrize("seen_by", ["the move", "the outcome", "get_telemetry"])

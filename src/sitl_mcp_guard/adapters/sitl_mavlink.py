@@ -49,10 +49,6 @@ POSITION_ONLY = (
 )
 
 
-class LinkBusy(TimeoutError):
-    """The link never went quiet, so a command was not transmitted."""
-
-
 class SitlMavlinkVehicle:
     ARRIVE_M = 0.5  # a move is done when the vehicle is this close to its target
     max_move_timeout_s = 120.0  # hard ceiling on the wait for one goto, whatever the distance and speed
@@ -116,10 +112,14 @@ class SitlMavlinkVehicle:
             problem = f"takeoff stopped before sending, nothing transmitted: {check.rule}: {check.reason}"
             self._check_observed_state(state, problem)
             raise CommandNotSent(problem, state)
+        self._transmitted = False
         try:
             self._set_mode("GUIDED")
-        except LinkBusy as exc:
-            raise CommandNotSent(f"takeoff stopped before sending: {exc}", state) from exc
+        except Exception as exc:
+            if self._transmitted:
+                raise
+            problem = f"takeoff stopped before sending, nothing transmitted: {type(exc).__name__}: {exc}"
+            raise CommandNotSent(problem, state) from exc
         self._arm()
         # Mode switch and arming took time. Check the vehicle again before it leaves the ground:
         # health, armed state and mode through the gate, then the takeoff fence on the same snapshot.
@@ -130,8 +130,11 @@ class SitlMavlinkVehicle:
             problem = "geofence: vehicle is outside the fence"
         if problem is not None:
             self._check_observed_state(state, f"takeoff stopped after arming, no climb commanded: {problem}")
-            self._disarm_quietly()
-            raise RuntimeError(f"takeoff stopped after arming, no climb commanded: {problem}")
+            disarmed = self._disarm_quietly()
+            problem = f"takeoff stopped after arming, no climb commanded: {problem}"
+            if disarmed is not None:  # the guard must not forget this when its own next read fails
+                raise VehicleDisarmed(problem, disarmed)
+            raise RuntimeError(problem)
         self._command(mavlink.MAV_CMD_NAV_TAKEOFF, 0, 0, 0, 0, 0, 0, alt_m)
         climbed = lambda: self._guided_position("takeoff")[2] >= alt_m - self.ARRIVE_M  # noqa: E731
         self._wait_for(f"climb to {alt_m} m", climbed, 30 + 4 * alt_m)
@@ -359,8 +362,9 @@ class SitlMavlinkVehicle:
         deadline = time.monotonic() + timeout_s
         self._drain(deadline)  # an ACK left over from an earlier command must not answer this one
         if time.monotonic() >= deadline:
-            raise LinkBusy(f"link too busy to send command {command}: nothing transmitted")
+            raise TimeoutError(f"link too busy to send command {command}: nothing transmitted")
         padded = [*params, *([0] * (7 - len(params)))]
+        self._transmitted = True  # from here on a failure may leave a command on its way
         self.master.mav.command_long_send(
             self.master.target_system, self.master.target_component, command, 0, *padded
         )
@@ -391,15 +395,25 @@ class SitlMavlinkVehicle:
         armed = lambda: bool(self._heartbeat().base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED)  # noqa: E731
         self._wait_for("armed state", armed, 5)
 
-    def _disarm_quietly(self) -> None:
-        """Best effort: the vehicle is on the ground and must not stay armed after a stopped takeoff."""
+    def _disarm_quietly(self) -> dict | None:
+        """Best effort: the vehicle is on the ground and must not stay armed after a stopped takeoff.
+
+        Returns what the heartbeat that confirmed the disarm showed, or None when it stayed unconfirmed.
+        """
+        seen: list = []
+
+        def disarmed() -> bool:
+            seen.append(self._heartbeat())
+            return not seen[-1].base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED
+
         try:
             self._command(mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0)
             # Wait briefly for a heartbeat that shows it, so the caller does not read a stale "armed".
-            disarmed = lambda: not self._heartbeat().base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED  # noqa: E731
             self._wait_for("disarmed state", disarmed, 2.0)
         except (RuntimeError, OSError):  # OSError covers a timeout and a lost link
-            pass
+            return None
+        position = dict.fromkeys(("north_m", "east_m", "alt_m", "boot_ms"))  # not read together with the heartbeat
+        return {"mode": mavutil.mode_string_v10(seen[-1]), "armed": False, **position}
 
     @staticmethod
     def _wait_for(what: str, condition, timeout_s: float) -> None:
