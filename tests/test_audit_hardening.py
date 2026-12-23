@@ -8,11 +8,15 @@
 
 from __future__ import annotations
 
+import importlib.metadata
 import json
 import os
+import queue
+import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -323,6 +327,12 @@ def test_the_integer_bound_is_linear_on_hostile_lines():
     assert time.perf_counter() - started < 5.0  # a quadratic scan of these would take minutes
 
 
+def _mcp_version() -> tuple[int, ...]:
+    raw = importlib.metadata.version("mcp")
+    parts = [int(m) for m in re.findall(r"\d+", raw)[:3]]
+    return tuple(parts)
+
+
 class StdioServer:
     """The real server process on --backend fake, driven with raw JSON-RPC lines over its pipes."""
 
@@ -331,13 +341,29 @@ class StdioServer:
         env = {**os.environ, "PYTHONPATH": str(SRC)}
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, cwd=cwd, env=env)
+        self._lines: queue.Queue[bytes] = queue.Queue()
+        self._reader = threading.Thread(target=self._pump_stdout, daemon=True)
+        self._reader.start()
+
+    def _pump_stdout(self) -> None:
+        try:
+            for line in iter(self.process.stdout.readline, b""):
+                self._lines.put(line)
+        except ValueError:
+            pass
+        finally:
+            self._lines.put(b"")
 
     def send(self, line: str) -> None:
         self.process.stdin.write(line.encode("utf-8") + b"\n")
         self.process.stdin.flush()
 
-    def reply(self) -> dict:
-        line = self.process.stdout.readline()
+    def reply(self, timeout: float = 20.0) -> dict:
+        try:
+            line = self._lines.get(timeout=timeout)
+        except queue.Empty:
+            self.kill()
+            raise AssertionError(f"the server did not reply within {timeout:.1f}s")
         assert line, f"the server closed its output: {self.process.stderr.read().decode('utf-8', 'replace')[-2000:]}"
         return json.loads(line)
 
@@ -528,7 +554,7 @@ def test_a_second_server_process_on_the_same_audit_log_exits_and_the_first_keeps
     stderr = second.process.stderr.read().decode("utf-8", "replace")
     assert stderr.startswith("sitl-mcp-guard: audit log ") and "already open for writing" in stderr
     assert "Traceback" not in stderr
-    assert second.process.stdout.read() == b""  # it never spoke MCP
+    assert second._lines.get(timeout=20) == b""  # it never spoke MCP
 
     answer = first.call(2, "propose_goto_ned", '{"north_m":10,"east_m":0,"alt_m":10}')
     assert json.loads(answer["result"]["content"][0]["text"])["outcome"] == "completed"
@@ -796,16 +822,28 @@ def test_a_client_that_never_flew_leaves_the_vehicle_alone(tmp_path):
     assert vehicle.calls == []
 
 
-@pytest.mark.parametrize("tool, arguments", [
-    ("propose_goto_ned", "[900,0,10]"),
-    ("propose_takeoff", '"900"'),
-    ("propose_inspection_grid", '{"waypoints":[{"north_m":"\\ud800","east_m":0,"alt_m":10}]}'),
-    ("propose_inspection_grid", '{"waypoints":[{"north_m":%s,"east_m":0,"alt_m":10}]}' % ("[" * 300 + "]" * 300)),
+@pytest.mark.parametrize("tool, arguments, parses", [
+    ("propose_goto_ned", "[900,0,10]", True),
+    ("propose_takeoff", '"900"', True),
+    ("propose_inspection_grid", '{"waypoints":[{"north_m":"\\ud800","east_m":0,"alt_m":10}]}', False),
+    ("propose_inspection_grid", '{"waypoints":[{"north_m":%s,"east_m":0,"alt_m":10}]}' % ("[" * 300 + "]" * 300), False),
 ], ids=["list", "string", "surrogate", "deep"])
-def test_a_proposal_the_protocol_layer_refuses_is_still_audited(stdio, tmp_path, tool, arguments):
+def test_a_proposal_the_protocol_layer_refuses_is_still_audited(stdio, tmp_path, tool, arguments, parses):
     running = stdio()
     running.initialize()
-    assert "error" in running.call(1, tool, arguments)
+    answer = running.call(1, tool, arguments) if parses else None
+    if not parses:
+        # Only mcp 2.4 and later (Python 3.11 and later) answers a line it cannot parse.
+        running.send('{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"%s","arguments":%s}}'
+                     % (tool, arguments))
+        after = running.call(2, "get_telemetry", "{}")
+        if after["id"] == 1:
+            answer, after = after, running.reply()
+        assert after["id"] == 2 and "result" in after  # the server is still healthy
+    if parses or _mcp_version() >= (2, 4):
+        assert answer is not None and "error" in answer
+    else:
+        assert answer is None or "error" in answer
     assert running.stop() == 0
     records = audit.read(tmp_path / "audit.jsonl")
     assert [(r["verdict"], r["rule"]) for r in records] == [("DENY", "rejected_before_gate")]
