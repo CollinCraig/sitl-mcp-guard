@@ -1113,6 +1113,57 @@ def test_a_call_withdrawn_during_its_read_and_denied_by_the_gate_does_not_read_a
     assert reads == [1] and vehicle.calls == []
 
 
+def withdrawn_while_recording(guard, vehicle, event, tool, cmd, leave) -> tuple[list, list]:
+    """Run a proposal whose client leaves during the append of the first such record, which fails.
+
+    Returns the telemetry reads after that moment and the records that were tried from then on.
+    """
+    reads, tried, cancelled = [], [], []
+    read, append = vehicle.telemetry, guard.audit.append
+    vehicle.telemetry = lambda: (tried and reads.append(1), read())[1]
+
+    def failing(record):
+        if not tried and record["event"] != event:
+            return append(record)
+        if not tried:
+            guard.client_leaving() if leave == "disconnect" else cancelled.append(1)
+        tried.append(record)
+        raise OSError(28, "No space left on device")
+
+    guard.audit.append = failing
+    with pytest.raises(AuditWriteError, match="aborted, no RTL sent: "):
+        guard.propose(tool, cmd, lambda: bool(cancelled))
+    return reads, tried
+
+
+@pytest.mark.parametrize("leave", ["cancel", "disconnect"])
+def test_a_grid_leg_withdrawn_while_its_record_fails_does_not_read_the_vehicle_again(tmp_path, leave):
+    vehicle = FakeVehicle()
+    vehicle.armed, vehicle.mode, vehicle.alt_m = True, "GUIDED", 10.0  # somebody else's flight
+    read, answers = vehicle.telemetry, [True, False]  # the gate gets an answer, the first leg does not
+    vehicle.telemetry = lambda: read() if not answers or answers.pop(0) else None
+    with audit.AuditLog(tmp_path / "audit.jsonl") as log:
+        guard = Guard(vehicle, SafetyPolicy(), log)
+        reads, tried = withdrawn_while_recording(guard, vehicle, "leg", "propose_inspection_grid", GRID, leave)
+    assert reads == [] and vehicle.calls == []
+    assert [record["event"] for record in tried] == ["leg", "outcome"]  # one attempt to record the failure
+    assert tried[1]["abort_rule"] == "audit_failure" and tried[1]["legs_flown"] == 0 and tried[1]["telemetry"] is None
+
+
+@pytest.mark.parametrize("leave", ["cancel", "disconnect"])
+@pytest.mark.parametrize("tool, cmd", [
+    ("propose_goto_ned", GOTO), ("propose_inspection_grid", {**GRID, "waypoints": GRID["waypoints"][:1]}),
+], ids=["move", "grid"])
+def test_a_completed_call_seen_disarmed_and_withdrawn_does_not_read_the_vehicle_again(bench, tool, cmd, leave):
+    move = bench.vehicle.goto_ned
+    bench.vehicle.goto_ned = lambda *args: (move(*args), setattr(bench.vehicle, "armed", False))
+    reads, tried = withdrawn_while_recording(bench.guard, bench.vehicle, "outcome", tool, cmd, leave)
+    assert reads == [] and bench.vehicle.calls == [LEG_1]
+    assert [record["status"].split(",")[0] for record in tried] == ["completed", "aborted"]
+    assert tried[0]["telemetry"]["armed"] is False
+    assert tried[1]["abort_rule"] == "audit_failure" and tried[1]["telemetry"] is None
+
+
 def test_a_withdrawn_call_that_cannot_be_recorded_still_stops_this_guards_own_flight(bench, monkeypatch):
     bench.fail_appends(monkeypatch)
     with pytest.raises(AuditWriteError, match="aborted, RTL commanded"):

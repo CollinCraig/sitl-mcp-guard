@@ -227,7 +227,7 @@ class Guard:
             return self._observed_abort(tool, exc)
         except Exception as exc:
             return self._abort(tool, _error("adapter error", exc), "adapter_error", self._read_telemetry())
-        return self._outcome(tool, "completed")
+        return self._outcome(tool, "completed", withdrawn=cancelled)
 
     def _rtl(self, tool: str) -> dict:
         """trigger_rtl: RTL, and the same bounded fallback as an abort when RTL is not confirmed."""
@@ -256,7 +256,7 @@ class Guard:
             if leg.allowed:
                 leg = evaluate({"type": "goto_ned", **point, "speed_mps": cmd["speed_mps"]}, telemetry, self.policy)
             record = {"event": "leg", "tool": tool, "index": index, **_verdict(leg), "telemetry": telemetry}
-            self._record(tool, record, legs_flown=flown)
+            self._record(tool, record, withdrawn=cancelled, legs_flown=flown)
             if not leg.allowed:
                 why = f"before waypoint {index}: {leg.rule}: {leg.reason}"
                 return self._abort(tool, why, leg.rule, telemetry, legs_flown=flown)
@@ -269,7 +269,7 @@ class Guard:
                 why = _error(f"adapter error at waypoint {index}", exc)
                 return self._abort(tool, why, "adapter_error", self._read_telemetry(), legs_flown=flown)
             flown += 1
-        return self._outcome(tool, "completed", legs_flown=flown)
+        return self._outcome(tool, "completed", withdrawn=cancelled, legs_flown=flown)
 
     def _observed_abort(self, tool: str, exc: FlightStateChanged | CommandNotSent, **extra) -> dict:
         """Stop after the adapter itself saw a takeover (armed, not in GUIDED) or a disarm, or sent nothing.
@@ -382,10 +382,12 @@ class Guard:
         is_number = isinstance(age, (int, float)) and not isinstance(age, bool)
         return is_number and 0 <= age <= self.policy.max_telemetry_age_s
 
-    def _outcome(self, tool: str, status: str, flight_stopped: bool = False, **extra) -> dict:
+    def _outcome(
+        self, tool: str, status: str, flight_stopped: bool = False, withdrawn=lambda: False, **extra
+    ) -> dict:
         record = {"event": "outcome", "tool": tool, "status": status, **extra, "telemetry": self._read_telemetry()}
         carried = {key: value for key, value in extra.items() if key == "legs_flown"}
-        self._record(tool, record, flight_stopped, **carried)
+        self._record(tool, record, flight_stopped, withdrawn, **carried)
         for audit_only in ("abort_trigger_telemetry", "abort_recheck_telemetry"):
             extra.pop(audit_only, None)  # the caller gets the status text
         return {"outcome": status, **extra}
