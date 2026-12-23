@@ -9,8 +9,10 @@ The connection string must point at this machine's loopback.
 
 from __future__ import annotations
 
+import contextlib
 import math
 import os
+import sys
 import time
 
 os.environ.setdefault("MAVLINK20", "1")  # must be set before pymavlink is imported
@@ -27,6 +29,7 @@ from sitl_mcp_guard.safety_gate import SafetyPolicy, evaluate  # noqa: E402
 
 mavlink = mavutil.mavlink
 
+GUARD_SYSTEM = 255  # MAVLink system id of this adapter
 M_PER_E7_DEG = 0.011131884502145034  # metres per 1e-7 degree of latitude (ArduPilot LOCATION_SCALING_FACTOR)
 STATE_MESSAGES = ("HEARTBEAT", "GLOBAL_POSITION_INT", "SYS_STATUS", "EKF_STATUS_REPORT", "GPS_RAW_INT", "HOME_POSITION")
 EKF_REQUIRED = (
@@ -58,9 +61,10 @@ class SitlMavlinkVehicle:
     ):
         require_loopback_url(url)
         self.policy = policy or SafetyPolicy()
-        self.master = mavutil.mavlink_connection(url, source_system=255)
-        if self.master.wait_heartbeat(timeout=connect_timeout_s) is None:
-            raise ConnectionError(f"no MAVLink heartbeat on {url} within {connect_timeout_s:.0f} s")
+        with contextlib.redirect_stdout(sys.stderr):  # pymavlink prints its retries, and stdout belongs to MCP
+            self.master = mavutil.mavlink_connection(url, source_system=GUARD_SYSTEM)
+        self._handle_lost_links()
+        self._find_autopilot(url, connect_timeout_s)
         for name in STATE_MESSAGES[1:]:  # HEARTBEAT is always sent at 1 Hz
             message_id = getattr(mavlink, f"MAVLINK_MSG_ID_{name}")
             self._command(mavlink.MAV_CMD_SET_MESSAGE_INTERVAL, message_id, 1e6 / rate_hz)
@@ -99,6 +103,13 @@ class SitlMavlinkVehicle:
         }
 
     def takeoff(self, alt_m: float) -> None:
+        # Last look before transmitting, as in goto_ned: a pilot who armed since the gate decided keeps the vehicle.
+        state = self.telemetry()
+        check = evaluate({"type": "takeoff", "alt_m": alt_m}, state, self.policy)
+        if not check.allowed:
+            problem = f"takeoff stopped before sending, nothing transmitted: {check.rule}: {check.reason}"
+            self._check_observed_state(state, problem)
+            raise RuntimeError(problem)
         self._set_mode("GUIDED")
         self._arm()
         # Mode switch and arming took time. Check the vehicle again before it leaves the ground:
@@ -169,12 +180,58 @@ class SitlMavlinkVehicle:
 
     # ---- MAVLink plumbing ----
 
+    def _handle_lost_links(self) -> None:
+        """Turn the ways pymavlink reports a lost peer into errors or silence that the callers already handle.
+
+        A closed TCP socket always reads as ready, and pymavlink prints a line for every such read.
+        Left alone, one read of a closed link spins until its deadline and prints without end.
+        """
+        link = self.master
+
+        def closed():
+            raise ConnectionError("the simulator closed the MAVLink connection")
+
+        link.handle_eof = link.handle_disconnect = closed  # only TCP clients call these
+        receive = getattr(link, "recv", None)
+        if isinstance(link, mavutil.mavudp):
+
+            def recv(n=None):
+                try:
+                    return receive(n)
+                except ConnectionResetError:  # Windows: an earlier datagram went to a port that is now closed
+                    return b""
+
+            link.recv = recv
+        elif isinstance(link, mavutil.mavtcpin):
+
+            def recv(n=None):
+                data = receive(n)
+                if link.port is not None and data == b"":  # end of file. Nothing to read is "" here.
+                    link.port.close()
+                    link.port, link.fd = None, link.listen.fileno()  # wait for the simulator to connect again
+                return data
+
+            link.recv = recv
+
+    def _find_autopilot(self, url: str, timeout_s: float) -> None:
+        """Wait for an ArduPilot heartbeat and talk to that system and component only.
+
+        Ground stations, companion computers and gimbals send heartbeats on the same link. pymavlink
+        returns whichever comes first, and it never sets target_component.
+        """
+        deadline = time.monotonic() + timeout_s
+        while (left := deadline - time.monotonic()) > 0:
+            heartbeat = self.master.wait_heartbeat(timeout=left)
+            if heartbeat is not None and heartbeat.autopilot == mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA:
+                self.master.target_system = heartbeat.get_srcSystem()
+                self.master.target_component = heartbeat.get_srcComponent()
+                return
+        raise ConnectionError(f"no ArduPilot heartbeat on {url} within {timeout_s:.0f} s")
+
     def _from_vehicle(self, message) -> bool:
         """True for a message sent by the autopilot this adapter is connected to."""
-        component = self.master.target_component
-        return message.get_srcSystem() == self.master.target_system and (
-            component == 0 or message.get_srcComponent() == component
-        )
+        source = (message.get_srcSystem(), message.get_srcComponent())
+        return source == (self.master.target_system, self.master.target_component)
 
     def _drain(self, deadline: float) -> None:
         """Drop everything already queued on the link, so later reads only see new messages.
@@ -276,7 +333,9 @@ class SitlMavlinkVehicle:
         )
         while time.monotonic() < deadline:
             ack = self.master.recv_match(type="COMMAND_ACK", blocking=True, timeout=0.5)
-            if ack is not None and self._from_vehicle(ack) and ack.command == command:
+            # The vehicle also answers other ground stations on a shared link. 0 means it did not say whom.
+            ours = getattr(ack, "target_system", 0) in (0, GUARD_SYSTEM)
+            if ack is not None and ours and self._from_vehicle(ack) and ack.command == command:
                 if ack.result != mavlink.MAV_RESULT_ACCEPTED:
                     raise RuntimeError(f"vehicle refused command {command}: MAV_RESULT {ack.result}")
                 return
@@ -308,7 +367,7 @@ class SitlMavlinkVehicle:
             # Wait briefly for a heartbeat that shows it, so the caller does not read a stale "armed".
             disarmed = lambda: not self._heartbeat().base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED  # noqa: E731
             self._wait_for("disarmed state", disarmed, 2.0)
-        except (RuntimeError, TimeoutError):
+        except (RuntimeError, OSError):  # OSError covers a timeout and a lost link
             pass
 
     @staticmethod

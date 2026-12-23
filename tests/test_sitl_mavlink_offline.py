@@ -58,9 +58,10 @@ class Clock:
 class FakeLink:
     """Stands in for the pymavlink connection and for a simple, obedient autopilot behind it."""
 
-    target_system, target_component = 1, 1
+    target_system, target_component = 0, 0  # what a new pymavlink connection holds, until the adapter sets them
 
     def __init__(self, clock: Clock):
+        self.earlier: list[Message] = []  # heartbeats from others, heard before the vehicle's
         self.clock = clock
         self.mav = self
         self.inbox: deque = deque()
@@ -83,7 +84,8 @@ class FakeLink:
     # -- what the adapter calls --
 
     def wait_heartbeat(self, timeout=None):
-        return self._heartbeat()
+        self.clock.now += 0.5
+        return self.earlier.pop(0) if self.earlier else self._heartbeat()
 
     def mode_mapping(self):
         return MODES
@@ -205,6 +207,23 @@ def test_connect_requests_the_telemetry_streams_and_reads_the_firmware(vehicle, 
                          mavlink.MAVLINK_MSG_ID_EKF_STATUS_REPORT, mavlink.MAVLINK_MSG_ID_GPS_RAW_INT,
                          mavlink.MAVLINK_MSG_ID_HOME_POSITION]
     assert vehicle.firmware == "ArduPilot 4.7.2 (fb773567)"
+
+
+def other_heartbeat(system: int, component: int, kind: int) -> Message:
+    return Message("HEARTBEAT", system, component, type=kind, autopilot=mavlink.MAV_AUTOPILOT_INVALID, base_mode=0, custom_mode=0)
+
+
+def test_connect_waits_for_the_autopilot_behind_other_heartbeats(link):
+    link.earlier = [other_heartbeat(254, 190, mavlink.MAV_TYPE_GCS), other_heartbeat(1, 191, mavlink.MAV_TYPE_ONBOARD_CONTROLLER)]
+    vehicle = SitlMavlinkVehicle("udpin:127.0.0.1:14550")
+    assert (vehicle.master.target_system, vehicle.master.target_component) == (1, 1)
+
+
+def test_connect_gives_up_when_only_a_ground_station_is_heard(link):
+    link.earlier = [other_heartbeat(254, 190, mavlink.MAV_TYPE_GCS)] * 100
+    with pytest.raises(ConnectionError, match="no ArduPilot heartbeat on udpin:127.0.0.1:14550 within 10 s"):
+        SitlMavlinkVehicle("udpin:127.0.0.1:14550", connect_timeout_s=10)
+    assert link.sent == []
 
 
 def test_firmware_from_another_system_is_ignored(link):
@@ -353,6 +372,7 @@ def test_an_ack_from_another_system_or_component_does_not_answer_the_command(veh
         Message("COMMAND_ACK", system=9, command=SPEED, result=FAILED),
         Message("COMMAND_ACK", component=191, command=SPEED, result=FAILED),
         Message("COMMAND_ACK", command=ARM, result=FAILED),  # right sender, different command
+        Message("COMMAND_ACK", command=SPEED, result=FAILED, target_system=254),  # an answer to another ground station
     ]
     vehicle._command(SPEED, 1, 3.0, -1)
 
@@ -373,6 +393,14 @@ def test_takeoff_sets_guided_arms_revalidates_and_then_climbs(vehicle, link):
     assert link.sent[0][2][:2] == (mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, MODES["GUIDED"])
     assert link.sent[2][2][6] == 10.0
     assert (link.armed, link.relative_alt_mm) == (True, 10000)
+
+
+def test_takeoff_leaves_a_pilot_alone_who_armed_after_the_gate_decided(vehicle, link):
+    link.sent.clear()
+    link.armed, link.custom_mode = True, MODES["LOITER"]
+    with pytest.raises(FlightModeChanged, match="nothing transmitted: armed_state"):
+        vehicle.takeoff(10.0)
+    assert link.sent == [] and link.custom_mode == MODES["LOITER"]
 
 
 def test_a_refused_arm_is_retried(vehicle, link):
