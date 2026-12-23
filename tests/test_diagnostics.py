@@ -1,3 +1,4 @@
+import errno
 import hashlib
 import json
 import os
@@ -295,6 +296,39 @@ def test_a_tool_name_cannot_add_or_erase_timeline_lines(tmp_path, capsys):
     assert diagnostics.main([str(path)]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 2 and "x\\x1b[2K\\r\\n009 forged \\u043e DENY" in lines[1]
+
+
+class BrokenOutput:
+    """A standard output whose every write fails."""
+
+    def __init__(self, code: int):
+        self.code = code
+
+    def write(self, text):
+        raise OSError(self.code, os.strerror(self.code))
+
+    def fileno(self):
+        return 99
+
+
+def test_the_null_device_that_replaces_a_closed_pipe_is_closed_again(monkeypatch):
+    done = []
+    monkeypatch.setattr(sys, "stdout", BrokenOutput(errno.EPIPE))
+    monkeypatch.setattr(diagnostics.os, "open", lambda *args: 98)
+    monkeypatch.setattr(diagnostics.os, "dup2", lambda *args: done.append(("dup2", *args)))
+    monkeypatch.setattr(diagnostics.os, "close", lambda *args: done.append(("close", *args)))
+    result = diagnostics.main([str(EVIDENCE / "B" / "audit.jsonl")])
+    monkeypatch.undo()
+    assert result == 1 and done == [("dup2", 98, 99), ("close", 98)]
+
+
+@pytest.mark.parametrize("code", [errno.ENOSPC, errno.EIO, *([errno.EINVAL] if os.name != "nt" else [])])
+def test_an_output_error_that_is_no_closed_pipe_is_not_hidden(monkeypatch, code):
+    monkeypatch.setattr(sys, "stdout", BrokenOutput(code))
+    with pytest.raises(OSError) as caught:
+        diagnostics.main([str(EVIDENCE / "B" / "audit.jsonl")])
+    monkeypatch.undo()
+    assert caught.value.errno == code
 
 
 def test_a_reader_that_closes_the_pipe_early_gets_no_traceback():

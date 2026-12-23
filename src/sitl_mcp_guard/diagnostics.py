@@ -5,6 +5,7 @@ against the same file snapshot that is rendered.
 """
 
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -158,8 +159,15 @@ def main(argv=None):
         for line in lines:
             print(printable(line))
         sys.stdout.flush()
-    except OSError:  # the reader closed the pipe early, as "| head" does (EPIPE, or EINVAL on Windows)
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # keeps the flush at exit quiet
+    except OSError as exc:
+        if exc.errno != errno.EPIPE and not (os.name == "nt" and exc.errno == errno.EINVAL):
+            raise  # a full disk, for example, is not a reader that left
+        # The reader closed the pipe early, as "| head" does. Windows reports that as EINVAL.
+        null = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(null, sys.stdout.fileno())  # keeps the flush at exit quiet
+        finally:
+            os.close(null)
         return 1
     return 0
 
