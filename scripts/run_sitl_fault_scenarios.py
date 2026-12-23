@@ -270,7 +270,7 @@ def main():
         try:
             vehicle = SitlMavlinkVehicle()
             control = SitlMavlinkVehicle("udpin:127.0.0.1:14551")
-            require(vehicle.firmware == control.firmware and vehicle.firmware.startswith("ArduPilot 4.7.2 ("),
+            require(vehicle.firmware == control.firmware and str(vehicle.firmware).startswith("ArduPilot 4.7.2 ("),
                     f"unexpected firmware {vehicle.firmware!r}, {control.firmware!r}")
             record_sends(vehicle, log)
             exercise(args.case, Guard(vehicle, SafetyPolicy(), log), control, log)

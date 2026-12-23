@@ -99,7 +99,7 @@ async def run(connect: str, out_dir: Path) -> int:
               and answer.get("legs_flown") == len(GRID) and miss <= 1.5,
               f"answer={answer} final position is {miss:.2f} m from the last waypoint")
         speed = state["max_goto_ground_speed_mps"]
-        check("measured ground speed stayed near the commanded speed", 0.5 < speed <= GRID_SPEED_MPS * 1.2,
+        check("measured ground speed stayed near the commanded speed", 0.5 < speed <= round(GRID_SPEED_MPS * 1.2, 2),
               f"max ground speed {speed} m/s, commanded {GRID_SPEED_MPS} m/s, policy cap {policy['max_speed_mps']} m/s")
 
         before = position(state)

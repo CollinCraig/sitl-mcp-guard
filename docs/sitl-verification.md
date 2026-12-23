@@ -19,6 +19,8 @@ Test modules:
 - `tests/test_mcp_offline.py`: end-to-end MCP tool calls, schema rejections, audit chain, and abort handling against `FakeVehicle`.
 - `tests/test_sitl_mavlink_offline.py`: `SitlMavlinkVehicle` behavior over a fake MAVLink link (including mid-move mode takeover, disarm, missing `GLOBAL_POSITION_INT`, fence check after arming, and busy-link deadline guards).
 - `tests/test_diagnostics.py` and `tests/test_fault_scenarios.py`: timeline rendering, `sitl-log-triage` export, and replay checks over the recorded SITL fault audits.
+- `tests/test_sitl_mavlink_sockets.py`: the same adapter over real loopback sockets, for what `pymavlink` itself does with other heartbeats, closed connections and restarts.
+- `tests/test_audit_hardening.py`: stop on audit write failure, oversized integers, refused requests, single-writer lock, RTL fallback, cancelled calls, and client disconnect.
 - `tests/test_audit_checkpoint.py`: signed checkpoint creation, verification, key handling, crash recovery, and tamper cases.
 - `tests/test_properties.py`: Hypothesis property tests.
 
@@ -29,7 +31,7 @@ python scripts/mutation_check.py
 python scripts/mutation_check.py --all-tests
 ```
 
-`scripts/mutation_check.py` copies the repo into a temporary directory, injects 81 hand-written single-check defects one at a time into `src/sitl_mcp_guard/safety_gate.py` (covering bounds, types, policy validation, geofence geometry, 3D step distance, command sanitization, RTL escape hatch, and exception catch-alls), and requires `pytest` to fail on every mutant. By default it runs `tests/test_safety_gate.py`; `--all-tests` runs the full suite (including `evidence/` replay tests) against each mutant. CI runs `pytest` only; run this script locally.
+`scripts/mutation_check.py` copies the repo into a temporary directory, injects 81 hand-written single-check defects one at a time into `src/sitl_mcp_guard/safety_gate.py` (covering bounds, types, policy validation, geofence geometry, 3D step distance, command sanitization, RTL escape hatch, and exception catch-alls), and requires `pytest` to fail on every mutant. By default it runs `tests/test_safety_gate.py`; `--all-tests` runs the full suite (including `evidence/` replay tests) against each mutant. CI runs the default form on Linux with Python 3.13. Run `--all-tests` locally.
 
 ## Hypothesis property tests
 
@@ -104,7 +106,7 @@ All four transcripts in `evidence/` were recorded on 2026-12-04 against ArduPilo
 Notes on provenance:
 
 - The first run caught an adapter bug: a speed set before the first position target after takeoff did not stick in `GUIDED` mode, so Copter peaked at 5.54 m/s on a 3.0 m/s leg (above the 5.0 m/s maximum commanded speed). Moving `MAV_CMD_DO_CHANGE_SPEED` after `SET_POSITION_TARGET_GLOBAL_INT` (pinned by `tests/test_sitl_mavlink_offline.py::test_goto_sends_the_position_target_before_the_speed`) brought peak ground speed to 3.08 m/s. The first two transcripts predate per-leg gating and in-flight RTL confirmation, so their RTL outcome reads `completed` and they contain no `leg` records.
-- `sitl-smoke-2026-12-04-final` ran on commit `45c1055`, exercising the normal paths of the pre-transmit gate check, post-arming fence check, heartbeat monitoring in wait loops, and deadline guards. Mid-move mode takeover was later exercised on SITL in fault scenario B below; disarm during a move, vehicle outside the fence after arming, and a busy link that never drains are covered by `tests/test_sitl_mavlink_offline.py`. Subsequent observed-takeover hardening, signed checkpoint, and property-test changes have not had a fresh live SITL run and are verified by the offline test suite only (audit replay checks the recorded 2026-12-04 transcripts against the flight checker, not the newer code paths).
+- `sitl-smoke-2026-12-04-final` ran on commit `45c1055`, exercising the normal paths of the pre-transmit gate check, post-arming fence check, heartbeat monitoring in wait loops, and deadline guards. Mid-move mode takeover was later exercised on SITL in fault scenario B below; disarm during a move, vehicle outside the fence after arming, and a busy link that never drains are covered by `tests/test_sitl_mavlink_offline.py`. The later observed-takeover, signed checkpoint, property-test, RTL fallback, audit-failure stop, cancel and disconnect, and MAVLink link changes have no recorded live SITL run in this repository and are covered by the offline test suite (audit replay checks the recorded 2026-12-04 transcripts against the flight checker, not the newer code paths).
 
 ## Live fault scenarios (A, B, C)
 

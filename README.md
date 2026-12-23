@@ -46,7 +46,10 @@ so it waits quietly for a client:
 python -m sitl_mcp_guard.server --backend fake
 ```
 
-Client config, using the installed `sitl-mcp-guard` entry point:
+Client config, using the installed `sitl-mcp-guard` entry point. If the client
+does not start inside the virtual environment, use the full path to it
+(`.venv/bin/sitl-mcp-guard`, or `.venv\Scripts\sitl-mcp-guard.exe` on Windows).
+Add `"--audit"` and a full path to choose where the log goes:
 
 ```json
 {
@@ -164,9 +167,9 @@ There are two levels of evidence here, and they cover different code.
 **Offline model.** The test suite runs against the fake vehicle, with no
 simulator. It includes Hypothesis property tests that restate the gate's
 rules independently, and a mutation check that weakens one gate check at a
-time and expects a test to fail each time. CI runs both on Linux and Windows
-with Python 3.10 to 3.13, plus a hash-chain check of every recorded audit
-log.
+time and expects a test to fail each time. CI runs the suite on Linux and
+Windows with Python 3.10 to 3.13. One Linux job runs the mutation check and
+verifies the hash chain of every recorded audit log.
 
 **Live Copter SITL, recorded 2026-12-04** on ArduPilot 4.7.2 (`fb773567`):
 
@@ -183,8 +186,9 @@ log.
 | [C. GPS loss](evidence/sitl-fault-scenarios-2026-12-04/C/) | fix drops from 6 to 1, EKF still healthy | denied the next goto with `gps_fix`, sent 0 position targets |
 
 Changes after those runs (takeover hardening, signed checkpoints, property
-tests, RTL fallback, stop on audit failure, stop on cancel or disconnect) are
-verified offline only.
+tests, RTL fallback, stop on audit failure, stop on cancel or disconnect,
+MAVLink link handling) have no recorded SITL run here. The offline suite
+covers them.
 Method and provenance: [docs/sitl-verification.md](docs/sitl-verification.md).
 
 ## Limits

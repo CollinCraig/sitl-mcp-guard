@@ -14,7 +14,7 @@ Every line carries three chain fields added by `AuditLog.append()` (placed last 
 
 ### Event types
 
-- `proposal`: written for every gated tool call and for calls refused by MCP schema validation or by the protocol layer (`rule: "rejected_before_gate"`; a line that is not readable JSON is recorded under the tool name `(unreadable message)`, cut to 2000 characters). Holds `tool`, `proposal` (arguments as received), `verdict` (`"ALLOW"` or `"DENY"`), `rule`, `reason`, `sanitized_cmd` (or `null` on deny), and `telemetry` (snapshot seen by the gate).
+- `proposal`: written for every gated tool call and for calls refused by MCP schema validation or by the protocol layer (`rule: "rejected_before_gate"`; a line that is not readable JSON, or a `tools/call` that is not a valid JSON-RPC request, is recorded under the tool name `(unreadable message)`, cut to 2000 characters). Holds `tool`, `proposal` (arguments as received), `verdict` (`"ALLOW"` or `"DENY"`), `rule`, `reason`, `sanitized_cmd` (or `null` on deny), and `telemetry` (snapshot seen by the gate).
 - `leg`: written just before each waypoint of an allowed `propose_inspection_grid`. Holds `tool`, `index` (0-based waypoint index), `verdict`, `rule`, `reason`, `sanitized_cmd`, and fresh `telemetry`.
 - `outcome`: written after an allowed command finishes or aborts. Holds `tool`, `status`, post-action `telemetry`, and optionally:
   - `legs_flown`: completed legs of an inspection grid.
@@ -100,7 +100,7 @@ python -m sitl_mcp_guard.diagnostics old-audit.jsonl --key-env GUARD_AUDIT_KEY
 python -m sitl_mcp_guard.server --backend fake --audit signed-audit.jsonl --checkpoint-key-file /path/to/guard.key
 ```
 
-Use `--checkpoint PATH` on `audit verify`, `audit checkpoint`, and `diagnostics` (or `--checkpoint-path PATH` on `server`) to store the checkpoint somewhere other than `<audit_path>.checkpoint.json`. Passing a custom checkpoint path without a key flag is a CLI error. Checkpoint output paths that resolve to the audit log or key file (`--key-file` / `--checkpoint-key-file`) are refused so signing cannot overwrite an input file.
+Use `--checkpoint PATH` on `audit verify`, `audit checkpoint`, and `diagnostics` (or `--checkpoint-path PATH` on `server`) to store the checkpoint somewhere other than `<audit_path>.checkpoint.json`. Passing a custom checkpoint path without a key flag is a CLI error. Checkpoint output paths that resolve to the audit log, its `.lock` file or the key file (`--key-file` / `--checkpoint-key-file`) are refused so signing cannot overwrite them. `audit checkpoint` is also refused while a writer has the log open: stop the server first.
 
 Without a key, no checkpoint is read or written, the JSONL output is unchanged, and `audit verify PATH` checks only the hash chain. The recorded transcripts in `evidence/` are unsigned.
 
@@ -108,7 +108,7 @@ Without a key, no checkpoint is read or written, the JSONL output is unchanged, 
 
 - Keys are supplied via `--key-file PATH` or `--key-env ENV_VAR` (on `server`: `--checkpoint-key-file` or `--checkpoint-key-env`). A key is never accepted as a direct command-line argument.
 - A key file is read as raw bytes with trailing `\r` and `\n` bytes stripped. Nothing else is stripped (a leading space stays part of the key).
-- An environment variable is encoded as UTF-8 bytes unchanged. The same text in a file (with or without a trailing newline) and in an environment variable produces the same key.
+- An environment variable is used as its exact bytes (on Windows, as UTF-8). The same text in a file (with or without a trailing newline) and in an environment variable produces the same key.
 - Empty keys are refused. The key is never written to the audit log or the checkpoint file.
 
 ### What checkpoint verification catches
@@ -123,7 +123,7 @@ With a key, `verify` checks the hash chain first, then the checkpoint. It exits 
 
 ### Single writer
 
-An `AuditLog` holds an exclusive operating system lock on `<audit_path>.lock` from the moment it opens until `close()` or the end of the process. A second `AuditLog` on the same log, in this process or another, is refused with `AuditConflictError`, and the server exits with a one-line error. Two writers would each keep their own `seq` and head hash and fork the chain for good. The operating system drops the lock when the process ends, so a stale lock file does not block a restart, and the lock file is never deleted. The lock is advisory: before every append the writer also checks that the file is exactly as long as it left it, and refuses to write when something else changed it. A write that fails part way is truncated back to the last complete record. Readers (`verify`, `scan`, `read`, diagnostics) take no lock.
+An `AuditLog` holds an exclusive operating system lock on `<audit_path>.lock` from the moment it opens until `close()` or the end of the process. Symlinks in the path are followed first, so an alias of the log takes the same lock. A hard link is not recognised. A second `AuditLog` on the same log, in this process or another, is refused with `AuditConflictError`, and the server exits with a one-line error. Two writers would each keep their own `seq` and head hash and fork the chain for good. The operating system drops the lock when the process ends, so a stale lock file does not block a restart, and the lock file is never deleted. The lock is advisory: before every append the writer also checks that the file is exactly as long as it left it, and refuses to write when something else changed it. A write that fails part way is truncated back to the last complete record. `audit checkpoint` takes the same lock while it signs. Readers (`verify`, `scan`, `read`, diagnostics) take no lock.
 
 ### Startup check and crash recovery
 
@@ -137,7 +137,7 @@ If any audit record cannot be written (a proposal, a grid leg or an outcome), no
 - **Rollback to an older signed pair:** someone who saved an earlier `(audit.jsonl, checkpoint.json)` pair can restore both together, and the pair will verify. Only the signed `ts` field inside the checkpoint then shows an earlier timestamp than expected.
 - **Checkpoint deletion:** someone without the key can delete the checkpoint file. Keyed verification will fail (showing the checkpoint is missing), though it cannot show what records were removed.
 - **Deleting both files:** deleting both the audit log and its checkpoint allows a keyed writer to start a fresh pair that verifies.
-- **Concurrent read during append:** because the JSONL record is written before the sidecar is replaced, a keyed `verify` running concurrently with an active writer can transiently report extra unsigned records (and on Windows can block the writer's `os.replace`).
+- **Concurrent read during append:** because the JSONL record is written before the sidecar is replaced, a keyed `verify` running concurrently with an active writer can transiently report extra unsigned records (and on Windows can block the writer's `os.replace`). Any `verify` can catch a record half written and report that the last record is incomplete. Run it again.
 
 ## Diagnostics timeline and telemetry prompt export
 

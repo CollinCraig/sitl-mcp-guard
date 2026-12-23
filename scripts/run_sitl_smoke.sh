@@ -10,11 +10,11 @@ set -euo pipefail
 
 repo="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
 [ "$#" -eq 1 ] || { echo "usage: run_sitl_smoke.sh OUT_DIR" >&2; exit 2; }
-ardupilot="${ARDUPILOT_DIR:-$HOME/ardupilot}"
+ardupilot="$(realpath -m -- "${ARDUPILOT_DIR:-$HOME/ardupilot}")"  # absolute: the simulator runs from a scratch directory
 binary="$ardupilot/build/sitl/bin/arducopter"
 [ -x "$binary" ] || { echo "SKIPPED: no ArduPilot SITL binary at $binary"; exit 3; }
 
-# Make OUT_DIR and a relative PYTHON absolute now: the simulator runs from a scratch directory.
+# Make OUT_DIR and a relative PYTHON absolute now, for the same reason.
 # -s keeps a venv's python symlink as it is, so the venv is still used.
 out="$(realpath -m -- "$1")"
 python="${PYTHON:-python3}"
