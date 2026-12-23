@@ -421,20 +421,19 @@ def check_checkpoint(actual_count: int, actual_head: str, key, checkpoint_path) 
 def write_checkpoint(log_path, key, checkpoint_path=None) -> dict:
     """Sign the current state of an intact log. A broken chain raises ValueError and nothing is written.
 
-    Raises AuditConflictError while a writer has the log open. That writer may append and sign between
-    the scan and the store here, and this older checkpoint would then replace its newer one.
+    Holds the writer lock from the scan until the checkpoint is stored, and leaves the lock file behind
+    as a writer does. A writer could otherwise append and sign in between, and this older checkpoint
+    would replace its newer one. Raises AuditConflictError while a writer has the log open.
     """
     key = _key_bytes(key)
-    # A writer always has a lock file. Without one there is nothing to wait for, and nothing is left
-    # beside a log that is only being signed, which may sit in a read-only archive.
-    descriptor = _take_writer_lock(Path(log_path)) if lock_path(log_path).exists() else None
+    os.stat(log_path)  # a missing log is an error, and must not leave a lock file behind
+    descriptor = _take_writer_lock(Path(log_path))
     try:
         count, head = scan(log_path)
         target = _checkpoint_target(log_path, checkpoint_path)
         return _store_checkpoint(target, key, count, head)
     finally:
-        if descriptor is not None:
-            _drop_writer_lock(descriptor)
+        _drop_writer_lock(descriptor)
 
 
 def verify_checkpoint(log_path, key, checkpoint_path=None) -> tuple[int, str]:

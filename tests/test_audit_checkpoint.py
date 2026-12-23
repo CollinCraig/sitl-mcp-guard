@@ -168,8 +168,8 @@ def test_branching_cycles_are_cut_without_losing_shared_values(tmp_path, monkeyp
 def test_failed_leg_checkpoint_prevents_dispatch_and_stops_the_flight(tmp_path, monkeypatch):
     path = tmp_path / "audit.jsonl"
     vehicle = FakeVehicle()
-    vehicle.takeoff(10)
     guard = Guard(vehicle, SafetyPolicy(), audit.AuditLog(path, KEY))
+    guard.propose("propose_takeoff", {"type": "takeoff", "alt_m": 10})
     replace = os.replace
 
     def fail_leg(source, target):
@@ -182,12 +182,12 @@ def test_failed_leg_checkpoint_prevents_dispatch_and_stops_the_flight(tmp_path, 
     with pytest.raises(AuditWriteError, match="checkpoint locked") as caught:
         guard.propose("propose_inspection_grid", cmd)
     assert isinstance(caught.value.__cause__, PermissionError)
-    # The leg is never flown. The vehicle was armed in GUIDED, so the flight is stopped with RTL.
+    # The leg is never flown. This guard's vehicle was armed in GUIDED, so the flight is stopped with RTL.
     assert vehicle.calls == [("takeoff", 10), ("rtl",)]
     rows, _ = audit.verified_read(path)
-    assert [row["event"] for row in rows] == ["proposal", "leg", "outcome"]
+    assert [row["event"] for row in rows] == ["proposal", "outcome", "proposal", "leg", "outcome"]
     assert rows[-1]["abort_rule"] == "audit_failure"
-    assert audit.verify_checkpoint(path, KEY)[0] == 3  # the outcome append re-signed the whole log
+    assert audit.verify_checkpoint(path, KEY)[0] == 5  # the outcome append re-signed the whole log
 
 
 @pytest.mark.parametrize(("failure", "state", "expect_rtl"), [
@@ -494,7 +494,30 @@ def test_an_empty_log_can_be_signed_and_verified(tmp_path):
     path.write_bytes(b"")
     assert audit.write_checkpoint(path, KEY)["tail_sha256"] == audit.GENESIS
     assert audit.verify_checkpoint(path, KEY) == (0, audit.GENESIS)
-    assert not audit.lock_path(path).exists()  # signing alone leaves nothing but the checkpoint
+    assert audit.lock_path(path).exists()  # kept, as a writer keeps it
+
+
+def test_a_writer_cannot_start_while_a_log_without_a_lock_file_is_being_signed(tmp_path, monkeypatch):
+    # The writer used to get in after the scan and sign record 1. The signer then stored its checkpoint for 0 records.
+    path = tmp_path / "audit.jsonl"
+    path.write_bytes(b"")
+    scan, refused = audit.scan, []
+
+    def scan_then_a_writer_starts(log_path):
+        state = scan(log_path)
+        try:
+            write_log(path, checkpoint_key=KEY)
+        except audit.AuditConflictError as exc:
+            refused.append(exc)
+        return state
+
+    monkeypatch.setattr(audit, "scan", scan_then_a_writer_starts)
+    audit.write_checkpoint(path, KEY)
+    monkeypatch.undo()
+    assert len(refused) == 1
+    assert audit.verify_checkpoint(path, KEY) == (0, audit.GENESIS)
+    write_log(path, checkpoint_key=KEY)  # and afterwards it can
+    assert audit.verify_checkpoint(path, KEY)[0] == 3
 
 
 # ---- opening a log with a key ----
@@ -562,7 +585,7 @@ def test_signed_and_unsigned_writers_produce_the_same_log_lines(tmp_path, monkey
 
 
 @pytest.mark.parametrize("path", RECORDED, ids=lambda path: path.parent.relative_to(EVIDENCE).as_posix())
-def test_recorded_unsigned_logs_verify_as_before_and_can_be_signed_elsewhere(path, tmp_path, capsys):
+def test_recorded_unsigned_logs_verify_as_before_and_a_copy_can_be_signed(path, tmp_path, capsys):
     before = path.read_bytes()
     count, head = audit.scan(path)
     summary = json.loads((path.parent / "summary.json").read_text(encoding="utf-8"))
@@ -570,10 +593,12 @@ def test_recorded_unsigned_logs_verify_as_before_and_can_be_signed_elsewhere(pat
         assert (summary["records"], summary["head_sha256"]) == (count, head)
     assert audit.main(["verify", str(path)]) == 0
     assert capsys.readouterr().out == f"OK: {path}: {count} records, chain intact, head sha256 {head}\n"
-    sidecar = tmp_path / "recorded.checkpoint.json"  # never beside the recorded evidence
-    audit.write_checkpoint(path, KEY, sidecar)
-    assert audit.verify_checkpoint(path, KEY, sidecar) == (count, head)
-    assert path.read_bytes() == before and not audit.default_checkpoint_path(path).exists()
+    copy = tmp_path / "audit.jsonl"  # signing leaves a lock file: never beside the recorded evidence
+    copy.write_bytes(before)
+    audit.write_checkpoint(copy, KEY)
+    assert audit.verify_checkpoint(path, KEY, audit.default_checkpoint_path(copy)) == (count, head)
+    assert path.read_bytes() == before
+    assert not audit.default_checkpoint_path(path).exists() and not audit.lock_path(path).exists()
 
 
 def test_there_are_recorded_logs_to_check():
