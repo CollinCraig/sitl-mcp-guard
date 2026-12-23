@@ -87,9 +87,6 @@ class FakeLink:
         self.clock.now += 0.5
         return self.earlier.pop(0) if self.earlier else self._heartbeat()
 
-    def mode_mapping(self):
-        return MODES
-
     def recv_match(self, type=None, blocking=False, timeout=None):
         self.clock.now += 0.001
         if self.flood and not blocking:
@@ -172,7 +169,7 @@ def clock(monkeypatch) -> Clock:
 @pytest.fixture
 def link(clock, monkeypatch) -> FakeLink:
     link = FakeLink(clock)
-    monkeypatch.setattr(sitl_mavlink.mavutil, "mavlink_connection", lambda url, source_system: link)
+    monkeypatch.setattr(sitl_mavlink.mavutil, "mavlink_connection", lambda url, **source: link)
     return link
 
 
@@ -209,8 +206,8 @@ def test_connect_requests_the_telemetry_streams_and_reads_the_firmware(vehicle, 
     assert vehicle.firmware == "ArduPilot 4.7.2 (fb773567)"
 
 
-def other_heartbeat(system: int, component: int, kind: int) -> Message:
-    return Message("HEARTBEAT", system, component, type=kind, autopilot=mavlink.MAV_AUTOPILOT_INVALID, base_mode=0, custom_mode=0)
+def other_heartbeat(system: int, component: int, kind: int, autopilot: int = mavlink.MAV_AUTOPILOT_INVALID) -> Message:
+    return Message("HEARTBEAT", system, component, type=kind, autopilot=autopilot, base_mode=0, custom_mode=0)
 
 
 def test_connect_waits_for_the_autopilot_behind_other_heartbeats(link):
@@ -219,9 +216,25 @@ def test_connect_waits_for_the_autopilot_behind_other_heartbeats(link):
     assert (vehicle.master.target_system, vehicle.master.target_component) == (1, 1)
 
 
+@pytest.mark.parametrize("kind", ["GCS", "ONBOARD_CONTROLLER", "GIMBAL", "ANTENNA_TRACKER", "FIXED_WING"])
+def test_connect_skips_a_heartbeat_that_names_ardupilot_but_is_no_copter(link, kind):
+    link.earlier = [other_heartbeat(7, 42, getattr(mavlink, f"MAV_TYPE_{kind}"), mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA)]
+    vehicle = SitlMavlinkVehicle("udpin:127.0.0.1:14550")
+    assert link.earlier == [] and (vehicle.master.target_system, vehicle.master.target_component) == (1, 1)
+
+
+@pytest.mark.parametrize("kind", ["QUADROTOR", "HEXAROTOR", "OCTOROTOR", "TRICOPTER", "HELICOPTER", "COAXIAL", "DODECAROTOR"])
+def test_connect_accepts_every_copter_frame(link, kind):
+    link.earlier = [other_heartbeat(3, 1, getattr(mavlink, f"MAV_TYPE_{kind}"), mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA)]
+    vehicle = SitlMavlinkVehicle.__new__(SitlMavlinkVehicle)
+    vehicle.master = link
+    vehicle._find_autopilot("test", 10)
+    assert link.target_system == 3 and vehicle._modes == {name: number for number, name in sitl_mavlink.mavutil.mode_mapping_acm.items()}
+
+
 def test_connect_gives_up_when_only_a_ground_station_is_heard(link):
     link.earlier = [other_heartbeat(254, 190, mavlink.MAV_TYPE_GCS)] * 100
-    with pytest.raises(ConnectionError, match="no ArduPilot heartbeat on udpin:127.0.0.1:14550 within 10 s"):
+    with pytest.raises(ConnectionError, match="no ArduPilot Copter heartbeat on udpin:127.0.0.1:14550 within 10 s"):
         SitlMavlinkVehicle("udpin:127.0.0.1:14550", connect_timeout_s=10)
     assert link.sent == []
 
@@ -373,6 +386,7 @@ def test_an_ack_from_another_system_or_component_does_not_answer_the_command(veh
         Message("COMMAND_ACK", component=191, command=SPEED, result=FAILED),
         Message("COMMAND_ACK", command=ARM, result=FAILED),  # right sender, different command
         Message("COMMAND_ACK", command=SPEED, result=FAILED, target_system=254),  # an answer to another ground station
+        Message("COMMAND_ACK", command=SPEED, result=FAILED, target_system=255, target_component=190),  # same id, other program
     ]
     vehicle._command(SPEED, 1, 3.0, -1)
 

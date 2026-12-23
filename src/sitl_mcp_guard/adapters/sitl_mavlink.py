@@ -29,7 +29,7 @@ from sitl_mcp_guard.safety_gate import SafetyPolicy, evaluate  # noqa: E402
 
 mavlink = mavutil.mavlink
 
-GUARD_SYSTEM = 255  # MAVLink system id of this adapter
+GUARD_SYSTEM, GUARD_COMPONENT = 255, 0  # MAVLink source ids of this adapter
 M_PER_E7_DEG = 0.011131884502145034  # metres per 1e-7 degree of latitude (ArduPilot LOCATION_SCALING_FACTOR)
 STATE_MESSAGES = ("HEARTBEAT", "GLOBAL_POSITION_INT", "SYS_STATUS", "EKF_STATUS_REPORT", "GPS_RAW_INT", "HOME_POSITION")
 EKF_REQUIRED = (
@@ -62,7 +62,9 @@ class SitlMavlinkVehicle:
         require_loopback_url(url)
         self.policy = policy or SafetyPolicy()
         with contextlib.redirect_stdout(sys.stderr):  # pymavlink prints its retries, and stdout belongs to MCP
-            self.master = mavutil.mavlink_connection(url, source_system=GUARD_SYSTEM)
+            self.master = mavutil.mavlink_connection(
+                url, source_system=GUARD_SYSTEM, source_component=GUARD_COMPONENT
+            )
         self._handle_lost_links()
         self._find_autopilot(url, connect_timeout_s)
         for name in STATE_MESSAGES[1:]:  # HEARTBEAT is always sent at 1 Hz
@@ -214,24 +216,39 @@ class SitlMavlinkVehicle:
             link.recv = recv
 
     def _find_autopilot(self, url: str, timeout_s: float) -> None:
-        """Wait for an ArduPilot heartbeat and talk to that system and component only.
+        """Wait for an ArduPilot Copter heartbeat and talk to that system and component only.
 
-        Ground stations, companion computers and gimbals send heartbeats on the same link. pymavlink
-        returns whichever comes first, and it never sets target_component.
+        Ground stations, companion computers and gimbals send heartbeats on the same link, and some of
+        them name ArduPilot as their autopilot. An antenna tracker even runs it. So the vehicle type has
+        to be one that pymavlink maps to Copter's flight modes. pymavlink itself returns whichever
+        heartbeat comes first, and it never sets target_component.
         """
         deadline = time.monotonic() + timeout_s
         while (left := deadline - time.monotonic()) > 0:
             heartbeat = self.master.wait_heartbeat(timeout=left)
-            if heartbeat is not None and heartbeat.autopilot == mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA:
+            if heartbeat is None or heartbeat.autopilot != mavlink.MAV_AUTOPILOT_ARDUPILOTMEGA:
+                continue
+            if mavutil.mode_mapping_bynumber(heartbeat.type) == mavutil.mode_mapping_acm:
+                # Kept here: pymavlink's own mode_mapping() follows the last heartbeat with this system id.
+                self._modes = mavutil.mode_mapping_byname(heartbeat.type)
                 self.master.target_system = heartbeat.get_srcSystem()
                 self.master.target_component = heartbeat.get_srcComponent()
                 return
-        raise ConnectionError(f"no ArduPilot heartbeat on {url} within {timeout_s:.0f} s")
+        raise ConnectionError(f"no ArduPilot Copter heartbeat on {url} within {timeout_s:.0f} s")
 
     def _from_vehicle(self, message) -> bool:
         """True for a message sent by the autopilot this adapter is connected to."""
         source = (message.get_srcSystem(), message.get_srcComponent())
         return source == (self.master.target_system, self.master.target_component)
+
+    @staticmethod
+    def _for_us(ack) -> bool:
+        """False for the answer to another program on the link, even one that shares this adapter's system id.
+
+        0 is a broadcast, or a vehicle that did not say whom it answers. MAVLink 1 has no such fields.
+        """
+        system, component = getattr(ack, "target_system", 0), getattr(ack, "target_component", 0)
+        return system in (0, GUARD_SYSTEM) and component in (0, GUARD_COMPONENT)
 
     def _drain(self, deadline: float) -> None:
         """Drop everything already queued on the link, so later reads only see new messages.
@@ -295,7 +312,7 @@ class SitlMavlinkVehicle:
         position = got["GLOBAL_POSITION_INT"][1] if "GLOBAL_POSITION_INT" in got else None
         if heartbeat is not None:
             armed = bool(heartbeat.base_mode & mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
-            if not armed or heartbeat.custom_mode != self.master.mode_mapping()["GUIDED"]:
+            if not armed or heartbeat.custom_mode != self._modes["GUIDED"]:
                 mode = mavutil.mode_string_v10(heartbeat)
                 known = position is not None and self._home is not None
                 north, east = self._north_east(position.lat, position.lon) if known else (None, None)
@@ -333,16 +350,14 @@ class SitlMavlinkVehicle:
         )
         while time.monotonic() < deadline:
             ack = self.master.recv_match(type="COMMAND_ACK", blocking=True, timeout=0.5)
-            # The vehicle also answers other ground stations on a shared link. 0 means it did not say whom.
-            ours = getattr(ack, "target_system", 0) in (0, GUARD_SYSTEM)
-            if ack is not None and ours and self._from_vehicle(ack) and ack.command == command:
+            if ack is not None and self._for_us(ack) and self._from_vehicle(ack) and ack.command == command:
                 if ack.result != mavlink.MAV_RESULT_ACCEPTED:
                     raise RuntimeError(f"vehicle refused command {command}: MAV_RESULT {ack.result}")
                 return
         raise TimeoutError(f"no COMMAND_ACK for command {command}")
 
     def _set_mode(self, name: str) -> None:
-        mode_id = self.master.mode_mapping()[name]
+        mode_id = self._modes[name]
         self._command(mavlink.MAV_CMD_DO_SET_MODE, mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED, mode_id)
         self._wait_for(f"mode {name}", lambda: self._heartbeat().custom_mode == mode_id, 5)
 
