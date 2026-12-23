@@ -348,8 +348,10 @@ class StdioServer:
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, cwd=cwd, env=env)
         self._lines: queue.Queue[bytes] = queue.Queue()
-        self._reader = threading.Thread(target=self._pump_stdout, daemon=True)
-        self._reader.start()
+        self._errors: list[bytes] = []
+        self._readers = [threading.Thread(target=pump, daemon=True) for pump in (self._pump_stdout, self._pump_stderr)]
+        for reader in self._readers:
+            reader.start()
 
     def _pump_stdout(self) -> None:
         try:
@@ -359,6 +361,19 @@ class StdioServer:
             pass
         finally:
             self._lines.put(b"")
+
+    def _pump_stderr(self) -> None:
+        """The SDK logs every refused call. Left unread, a full pipe (4 KB on Windows) would stop the server."""
+        try:
+            for line in iter(self.process.stderr.readline, b""):
+                self._errors.append(line)
+        except ValueError:
+            pass
+
+    def errors(self) -> str:
+        """Everything the server wrote to stderr. For after it has closed its output."""
+        self._readers[1].join(5)
+        return b"".join(self._errors).decode("utf-8", "replace")
 
     def send(self, line: str) -> None:
         self.process.stdin.write(line.encode("utf-8") + b"\n")
@@ -370,7 +385,7 @@ class StdioServer:
         except queue.Empty:
             self.kill()
             raise AssertionError(f"the server did not reply within {timeout:.1f}s")
-        assert line, f"the server closed its output: {self.process.stderr.read().decode('utf-8', 'replace')[-2000:]}"
+        assert line, f"the server closed its output: {self.errors()[-2000:]}"
         return json.loads(line)
 
     def initialize(self) -> None:
@@ -390,6 +405,8 @@ class StdioServer:
         try:
             return self.process.wait(timeout=20)
         finally:
+            for reader in self._readers if self.process.poll() is not None else ():
+                reader.join(5)
             for pipe in (self.process.stdout, self.process.stderr):
                 pipe.close()
 
@@ -569,7 +586,7 @@ def test_a_second_server_process_on_the_same_audit_log_exits_and_the_first_keeps
 
     second = stdio(path)
     assert second.process.wait(timeout=30) == 1
-    stderr = second.process.stderr.read().decode("utf-8", "replace")
+    stderr = second.errors()
     assert stderr.startswith("sitl-mcp-guard: audit log ") and "already open for writing" in stderr
     assert "Traceback" not in stderr
     assert second._lines.get(timeout=20) == b""  # it never spoke MCP
@@ -807,7 +824,7 @@ def test_a_call_cancelled_while_it_waited_is_denied_and_audited(bench):
 
 
 def test_a_cancelled_grid_stops_before_the_next_leg_and_goes_home(bench):
-    answers = iter([False, False, True])
+    answers = iter([False, False, False, True])  # before and after the gate, then before each leg
     answer = bench.guard.propose("propose_inspection_grid", GRID, lambda: next(answers))
     assert (answer["abort_rule"], answer["legs_flown"]) == ("cancelled", 1)
     assert bench.vehicle.calls == [LEG_1, ("rtl",)]
@@ -830,6 +847,73 @@ def test_a_client_that_goes_away_does_not_override_another_mode(bench, mode):
     bench.vehicle.inject_mode_change(mode)
     bench.guard.client_gone()
     assert bench.vehicle.calls == []
+
+
+@pytest.mark.parametrize("fail", ["leg", "proposal"])
+def test_an_audit_failure_does_not_stop_somebody_elses_flight(tmp_path, monkeypatch, fail):
+    vehicle = FakeVehicle()
+    vehicle.takeoff(10.0)  # not through the guard
+    vehicle.calls.clear()
+    with audit.AuditLog(tmp_path / "audit.jsonl") as log:
+        append = log.append
+
+        def failing(record):
+            if record["event"] == fail:
+                raise OSError(28, "No space left on device")
+            append(record)
+
+        monkeypatch.setattr(log, "append", failing)
+        with pytest.raises(AuditWriteError, match="aborted, no RTL sent: this guard is not flying the vehicle"):
+            Guard(vehicle, SafetyPolicy(), log).propose("propose_inspection_grid", GRID)
+    assert vehicle.calls == []
+
+
+@pytest.mark.parametrize("refused", [(), ("RTL",)])
+def test_a_confirmed_stop_ends_the_guards_hold_on_the_flight(bench, refused):
+    bench.vehicle.inject_mode_refusal(*refused)
+    read = bench.vehicle.telemetry
+    bench.vehicle.telemetry = lambda: {**read(), "age_s": 99.0}  # never current
+    bench.guard.propose("trigger_rtl", {"type": "rtl"})
+    sent = list(bench.vehicle.calls)
+    bench.guard.client_gone()  # a pilot may have the vehicle by now, and the guard cannot see it
+    assert bench.vehicle.calls == sent
+
+
+def test_calls_that_wait_when_the_client_leaves_let_the_rtl_go_first_and_do_not_read_the_vehicle(bench):
+    moving, move_on, order = threading.Event(), threading.Event(), []
+    goto, rtl, read, append = bench.vehicle.goto_ned, bench.vehicle.rtl, bench.vehicle.telemetry, bench.log.append
+
+    def slow_goto(*args):
+        moving.set()
+        assert move_on.wait(20)
+        goto(*args)
+
+    bench.vehicle.goto_ned = slow_goto
+    bench.vehicle.rtl = lambda: (order.append("rtl"), rtl())[1]
+    bench.vehicle.telemetry = lambda: (order.append("read"), read())[1]
+    bench.log.append = lambda record: (order.append(record.get("rule") or record["event"]), append(record))
+    calls = [lambda: bench.guard.propose("propose_goto_ned", GOTO)]
+    calls += [lambda: bench.guard.propose("propose_takeoff", {"type": "takeoff", "alt_m": 900.0})] * 5
+    calls += [lambda: bench.guard.reject("propose_takeoff", {}, "bad"), bench.guard.telemetry] * 5
+    threads = [threading.Thread(target=call) for call in calls]
+    threads[0].start()
+    assert moving.wait(20)
+    for thread in threads[1:]:
+        thread.start()
+    leaving = threading.Thread(target=bench.guard.client_gone)
+    leaving.start()
+    deadline = time.monotonic() + 20
+    while not bench.guard._leaving and time.monotonic() < deadline:
+        time.sleep(0.001)
+    order.clear()
+    move_on.set()
+    for thread in (*threads, leaving):
+        thread.join(20)
+        assert not thread.is_alive()
+    # The running move ends with its outcome, then comes the RTL. Then the ten calls, without a single read.
+    assert order[:5] == ["read", "outcome", "read", "rtl", "read"] and order[5] == "outcome"
+    assert sorted(order[6:]) == ["cancelled"] * 5 + ["rejected_before_gate"] * 5
+    assert audit.verify(bench.path) == len(bench.records())
 
 
 def test_a_client_that_never_flew_leaves_the_vehicle_alone(tmp_path):
@@ -885,9 +969,12 @@ def test_a_tool_call_that_is_not_a_valid_request_is_audited(message):
             yield '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_telemetry"}}'
             yield "\n"
 
-        return [line async for line in server._bounded_lines(lines(), lambda line, reason: refused.append((line, reason)))]
+        unreadable = lambda line, reason: refused.append((line, reason))  # noqa: E731
+        return [line async for line in server._bounded_lines(lines(), unreadable, called.append, lambda: ended.append(1))]
 
+    called, ended = [], []
     lines = asyncio.run(read())
+    assert [request.id for request in called] == [2] and ended == [1]
     assert len(lines) == 4  # the SDK still sees every line and answers it as it likes
     assert [line for line, _ in refused] == lines[:1] and refused[0][1]
 
@@ -925,27 +1012,101 @@ class Slow(FakeVehicle):
         server.audit_log.append({"event": "note", "reads": self.reads})
         return super().rtl()
 
-server = build_server(Slow(), None, sys.argv[1])
+vehicle = Slow()
+server = build_server(vehicle, None, sys.argv[1])
 server.guard.propose("propose_takeoff", {"type": "takeoff", "alt_m": 10})
 anyio.run(serve_stdio, server)
+server.audit_log.append({"event": "note", "reads": vehicle.reads})
 """
 
 
-@pytest.mark.parametrize("line", [
-    '{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":',
-    '{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"get_telemetry","arguments":{}}}',
-], ids=["unreadable", "telemetry"])
-def test_queued_messages_do_not_hold_up_the_rtl_after_the_client_has_gone(stdio, tmp_path, line):
+@pytest.mark.parametrize("line, audited", [
+    ('{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":', True),
+    ('{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"get_telemetry","arguments":{}}}', False),
+    ('{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"propose_takeoff","arguments":{"alt_m":900}}}', True),
+    ('{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"propose_takeoff","arguments":{"alt_m":"ten"}}}', True),
+], ids=["unreadable", "telemetry", "denied-takeoff", "invalid-takeoff"])
+def test_queued_messages_do_not_hold_up_the_rtl_after_the_client_has_gone(stdio, tmp_path, line, audited):
+    """100 messages: more than the 40 worker threads, so some calls never get one. None may go unrecorded."""
     running = stdio(script=SLOW_VEHICLE)
     running.initialize()
-    for number in range(1, 41):
+    for number in range(1, 101):
         running.send(line % number)
     assert running.stop() == 0
     records = audit.read(tmp_path / "audit.jsonl")
-    reads = next(record["reads"] for record in records if record["event"] == "note")
+    at_rtl, at_end = [index for index, record in enumerate(records) if record["event"] == "note"]
+    reads = records[at_rtl]["reads"]
     assert reads < 30, f"RTL was sent after {reads} reads"
-    assert records[-1]["event"] == "outcome" or line.endswith(":")  # bad lines are still recorded after the RTL
-    assert sum(record.get("rule") == "rejected_before_gate" for record in records) == (40 if line.endswith(":") else 0)
+    assert at_rtl < 30, f"RTL was sent after {at_rtl} records"
+    assert records[at_rtl + 1]["abort_rule"] == "client_gone"
+    assert records[at_end]["reads"] == reads + 1  # the outcome of the RTL. Nothing that waited read the vehicle.
+    assert sum(record.get("verdict") == "DENY" for record in records) == (100 if audited else 0)
+    assert audit.verify(tmp_path / "audit.jsonl") == len(records)
+
+
+def test_a_trigger_rtl_that_never_got_a_thread_is_still_sent_when_the_client_leaves(stdio, tmp_path):
+    # Nobody has flown through this guard, so leaving alone sends nothing: the RTL has to come from the call.
+    running = stdio(script="\n".join(line for line in SLOW_VEHICLE.splitlines() if "propose_takeoff" not in line))
+    running.initialize()
+    for number in range(1, 61):
+        running.send('{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"get_telemetry","arguments":{}}}' % number)
+    running.send('{"jsonrpc":"2.0","id":61,"method":"tools/call","params":{"name":"trigger_rtl","arguments":{}}}')
+    assert running.stop() == 0
+    records = [record for record in audit.read(tmp_path / "audit.jsonl") if record["event"] != "note"]
+    assert [(r["tool"], r.get("verdict"), r.get("status")) for r in records] == [
+        ("trigger_rtl", "ALLOW", None), ("trigger_rtl", None, "rtl_mode_confirmed"),
+    ]
+
+
+ENVELOPE = '"_meta":{"io.modelcontextprotocol/protocolVersion":"%s","io.modelcontextprotocol/clientCapabilities":{}}'
+TAKEOFF_CALL = '{"jsonrpc":"2.0","id":%s,"method":"tools/call","params":{"name":"propose_takeoff","arguments":{"alt_m":%d}%s}}'
+
+
+def test_a_call_of_another_protocol_era_is_audited_once(stdio, tmp_path):
+    running = stdio()
+    running.initialize()  # 2025-06-18
+    # Two calls with one id: only the first is refused by the protocol layer.
+    running.send(TAKEOFF_CALL % (5, 11, "," + ENVELOPE % "2026-07-28"))
+    running.send(TAKEOFF_CALL % (5, 900, ""))
+    answers = [running.reply(), running.reply()]
+    assert sorted("error" in answer for answer in answers) == [False, True]
+    refused = next(answer["error"] for answer in answers if "error" in answer)
+    assert refused["code"] == -32600
+    assert "error" in running.call(6, "propose_takeoff", "[1]")  # this one the server's own middleware records
+    assert running.stop() == 0
+    records = audit.read(tmp_path / "audit.jsonl")
+    assert sorted((r["verdict"], r["rule"], json.dumps(r["proposal"])) for r in records) == [
+        ("DENY", "altitude_bounds", '{"alt_m": 900, "type": "takeoff"}'),
+        ("DENY", "rejected_before_gate", "[1]"),
+        ("DENY", "rejected_before_gate", '{"alt_m": 11}'),
+    ]
+    assert {r["tool"] for r in records} == {"propose_takeoff"}
+    assert next(r["reason"] for r in records if r["proposal"] == {"alt_m": 11}) == refused["message"]
+
+
+def test_two_calls_with_one_id_are_told_apart_by_their_parameters():
+    calls = server._UnseenCalls()
+    for alt in (1, 2, 3):
+        calls.add(server.JSONRPCRequest(jsonrpc="2.0", id=5, method="tools/call", params={"alt_m": alt}))
+    calls.seen(5, {"alt_m": 2})
+    assert [calls.refused(5) for _ in range(3)] == [{"alt_m": 1}, {"alt_m": 3}, None]
+    calls.seen(6, None)  # a call that came another way, such as an in-memory client
+    assert calls.refused(6) is None and calls._params == {}
+
+
+@pytest.mark.parametrize("extra", ["", "," + ENVELOPE % "2099-01-01"], ids=["no-envelope", "unknown-version"])
+def test_a_call_a_2026_connection_refuses_is_audited_once(stdio, tmp_path, extra):
+    running = stdio()
+    running.send(TAKEOFF_CALL % (1, 900, "," + ENVELOPE % "2026-07-28"))  # opens the connection in the new era
+    assert "result" in running.reply()
+    running.send(TAKEOFF_CALL % (2, 10, extra))
+    assert "error" in running.reply()
+    assert running.stop() == 0
+    records = audit.read(tmp_path / "audit.jsonl")
+    assert [(r["verdict"], r["rule"], r["tool"]) for r in records] == [
+        ("DENY", "altitude_bounds", "propose_takeoff"), ("DENY", "rejected_before_gate", "propose_takeoff"),
+    ]
+    assert records[1]["proposal"] == {"alt_m": 10}
 
 
 def test_a_telemetry_read_withdrawn_while_it_waited_is_skipped(bench):

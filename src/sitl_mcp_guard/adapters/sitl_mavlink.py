@@ -21,6 +21,7 @@ from pymavlink import mavutil  # noqa: E402
 
 from sitl_mcp_guard.adapters import (  # noqa: E402
     FALLBACK_MODES,
+    CommandNotSent,
     FlightModeChanged,
     VehicleDisarmed,
     require_loopback_url,
@@ -46,6 +47,10 @@ POSITION_ONLY = (
     | mavlink.POSITION_TARGET_TYPEMASK_YAW_IGNORE
     | mavlink.POSITION_TARGET_TYPEMASK_YAW_RATE_IGNORE
 )
+
+
+class LinkBusy(TimeoutError):
+    """The link never went quiet, so a command was not transmitted."""
 
 
 class SitlMavlinkVehicle:
@@ -106,13 +111,15 @@ class SitlMavlinkVehicle:
 
     def takeoff(self, alt_m: float) -> None:
         # Last look before transmitting, as in goto_ned: a pilot who armed since the gate decided keeps the vehicle.
-        state = self.telemetry()
-        check = evaluate({"type": "takeoff", "alt_m": alt_m}, state, self.policy)
+        state, check = self._last_look({"type": "takeoff", "alt_m": alt_m})
         if not check.allowed:
             problem = f"takeoff stopped before sending, nothing transmitted: {check.rule}: {check.reason}"
             self._check_observed_state(state, problem)
-            raise RuntimeError(problem)
-        self._set_mode("GUIDED")
+            raise CommandNotSent(problem, state)
+        try:
+            self._set_mode("GUIDED")
+        except LinkBusy as exc:
+            raise CommandNotSent(f"takeoff stopped before sending: {exc}", state) from exc
         self._arm()
         # Mode switch and arming took time. Check the vehicle again before it leaves the ground:
         # health, armed state and mode through the gate, then the takeoff fence on the same snapshot.
@@ -129,6 +136,15 @@ class SitlMavlinkVehicle:
         climbed = lambda: self._guided_position("takeoff")[2] >= alt_m - self.ARRIVE_M  # noqa: E731
         self._wait_for(f"climb to {alt_m} m", climbed, 30 + 4 * alt_m)
 
+    def _last_look(self, cmd: dict):
+        """Read the vehicle right before transmitting and ask the gate again. Return (telemetry, decision)."""
+        try:
+            state = self.telemetry()
+        except Exception as exc:
+            problem = f"{cmd['type']} stopped before sending, nothing transmitted: {type(exc).__name__}: {exc}"
+            raise CommandNotSent(problem, None) from exc
+        return state, evaluate(cmd, state, self.policy)
+
     @staticmethod
     def _check_observed_state(state: dict, reason: str) -> None:
         if state.get("armed") is False:
@@ -140,15 +156,15 @@ class SitlMavlinkVehicle:
     def goto_ned(self, north_m: float, east_m: float, alt_m: float, speed_mps: float) -> None:
         # Last look before transmitting: the same gate, on telemetry read right now. It covers the
         # measured step length, the fence, armed state, GUIDED mode, health and freshness.
-        state = self.telemetry()
         cmd = {"type": "goto_ned", "north_m": north_m, "east_m": east_m, "alt_m": alt_m, "speed_mps": speed_mps}
-        check = evaluate(cmd, state, self.policy)
+        state, check = self._last_look(cmd)
         if not check.allowed:
             # A takeover or a disarm seen here is reported with the snapshot that showed it. The guard
             # then leaves the vehicle alone even when its own follow-up read fails.
             change = "disarmed" if state.get("armed") is False else "left GUIDED"
             self._check_observed_state(state, f"vehicle {change} before goto_ned ({check.reason})")
-            raise RuntimeError(f"goto stopped before sending, nothing transmitted: {check.rule}: {check.reason}")
+            problem = f"goto stopped before sending, nothing transmitted: {check.rule}: {check.reason}"
+            raise CommandNotSent(problem, state)
         target = (north_m, east_m, alt_m)
         distance = math.dist((state["north_m"], state["east_m"], state["alt_m"]), target)
         lat, lon = self._lat_lon(north_m, east_m)
@@ -343,7 +359,7 @@ class SitlMavlinkVehicle:
         deadline = time.monotonic() + timeout_s
         self._drain(deadline)  # an ACK left over from an earlier command must not answer this one
         if time.monotonic() >= deadline:
-            raise TimeoutError(f"link too busy to send command {command}: nothing transmitted")
+            raise LinkBusy(f"link too busy to send command {command}: nothing transmitted")
         padded = [*params, *([0] * (7 - len(params)))]
         self.master.mav.command_long_send(
             self.master.target_system, self.master.target_component, command, 0, *padded

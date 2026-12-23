@@ -41,11 +41,24 @@ class VehicleDisarmed(FlightStateChanged):
     rule = "armed_state"
 
 
+class CommandNotSent(RuntimeError):
+    """The adapter refused a takeoff or a move before it transmitted anything.
+
+    telemetry is what it saw at that moment, or None when it could not read the vehicle. The guard
+    has then not flown the vehicle with this command, so it does not become the guard's to send home.
+    """
+
+    def __init__(self, message: str, telemetry: dict | None):
+        super().__init__(message)
+        self.telemetry = telemetry
+
+
 class Vehicle(Protocol):
     """What the guard needs from a vehicle. takeoff and goto_ned block until done or raise.
 
     They raise FlightStateChanged when they see for themselves that a failsafe or a pilot
-    changed the mode, or that the vehicle disarmed. Any other exception is an adapter error.
+    changed the mode, or that the vehicle disarmed, and CommandNotSent when they refuse before
+    anything was transmitted. Any other exception is an adapter error.
 
     telemetry() returns a dict with these keys (None when unknown):
     north_m, east_m, alt_m (metres from home, alt positive up), battery_pct,

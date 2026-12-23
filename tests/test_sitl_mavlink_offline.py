@@ -670,6 +670,106 @@ def test_preflight_heartbeat_survives_missing_position_and_lost_followup(
     assert records()[-1]["abort_trigger_telemetry"]["mode"] == "LOITER"
 
 
+def on_read(vehicle, number: int, change) -> None:
+    """Run change() just before the vehicle is read for the number-th time from now."""
+    read, reads = vehicle.telemetry, []
+
+    def telemetry():
+        reads.append(None)
+        if len(reads) == number:
+            change()
+        return read()
+
+    vehicle.telemetry = telemetry
+
+
+def lose(vehicle) -> None:
+    vehicle.telemetry = lambda: (_ for _ in ()).throw(TimeoutError("link lost"))
+
+
+@pytest.mark.parametrize("seen", ["armed in GUIDED", "nothing"])
+def test_a_takeoff_refused_before_sending_leaves_somebody_elses_flight_alone(vehicle, link, tmp_path, seen):
+    guard, records = guarded(vehicle, tmp_path)
+    link.sent.clear()
+
+    def another_ground_station_takes_off():
+        link.armed, link.custom_mode = True, MODES["GUIDED"]
+        if seen == "nothing":
+            lose(vehicle)  # this very read fails, and so does every later one
+            vehicle.telemetry()
+
+    on_read(vehicle, 2, another_ground_station_takes_off)  # after the gate, before the adapter transmits
+    answer = guard.propose("propose_takeoff", {"type": "takeoff", "alt_m": 10.0})
+    assert answer["verdict"] == "ALLOW"
+    assert answer["outcome"].startswith("aborted, no RTL sent: this guard is not flying the vehicle (")
+    assert "nothing transmitted" in answer["outcome"] and answer["abort_rule"] == "adapter_error"
+    trigger = records()[-1]["abort_trigger_telemetry"]
+    assert trigger is None if seen == "nothing" else (trigger["armed"], trigger["mode"]) == (True, "GUIDED")
+    lose(vehicle)
+    guard.client_gone()  # still not this guard's flight
+    assert link.sent == [] and link.custom_mode == MODES["GUIDED"]
+
+
+def test_a_takeoff_that_finds_the_link_busy_has_sent_nothing_and_commands_nothing(vehicle, link, tmp_path):
+    guard, _ = guarded(vehicle, tmp_path)
+    link.sent.clear()
+    read, reads = vehicle.telemetry, []
+
+    def telemetry():
+        reads.append(None)
+        state = read()
+        link.flood = len(reads) >= 2
+        return state
+
+    vehicle.telemetry = telemetry
+    answer = guard.propose("propose_takeoff", {"type": "takeoff", "alt_m": 10.0})
+    assert answer["outcome"].startswith("aborted, no RTL sent: takeoff stopped before sending: link too busy")
+    link.flood = False
+    link.armed, link.custom_mode = True, MODES["GUIDED"]  # somebody else takes off
+    guard.client_gone()
+    assert link.sent == []
+
+
+@pytest.mark.parametrize("seen_by", ["the move", "the outcome", "get_telemetry"])
+def test_a_pilot_who_took_over_keeps_the_vehicle_when_the_client_leaves_and_the_link_is_lost(
+    vehicle, link, tmp_path, seen_by
+):
+    guard, _ = guarded(vehicle, tmp_path)
+    assert guard.propose("propose_takeoff", {"type": "takeoff", "alt_m": 10.0})["outcome"] == "completed"
+    loiter = lambda: setattr(link, "custom_mode", MODES["LOITER"])  # noqa: E731
+    if seen_by == "the move":
+        link.after[SPEED] = lambda: (loiter(), lose(vehicle))
+    elif seen_by == "the outcome":
+        on_read(vehicle, 3, loiter)  # the gate, the last look, and then the read for the outcome record
+    guard.propose("propose_goto_ned", GOTO)
+    if seen_by == "get_telemetry":
+        loiter()
+        assert guard.telemetry()["mode"] == "LOITER"
+    lose(vehicle)
+    link.sent.clear()
+    guard.client_gone()
+    assert link.sent == [] and link.custom_mode == MODES["LOITER"]
+
+
+def test_a_move_refused_before_sending_still_ends_this_guards_own_flight_with_rtl(vehicle, link, tmp_path):
+    guard, records = guarded(vehicle, tmp_path)
+    assert guard.propose("propose_takeoff", {"type": "takeoff", "alt_m": 10.0})["outcome"] == "completed"
+    link.sent.clear()
+    on_read(vehicle, 2, lambda: setattr(link, "battery", 10))
+    answer = guard.propose("propose_goto_ned", GOTO)
+    assert answer["outcome"].startswith("aborted, RTL commanded (adapter error: CommandNotSent: goto stopped before sending")
+    assert link.commands() == [SET_MODE] and link.custom_mode == MODES["RTL"]
+    assert records()[-1]["abort_trigger_telemetry"]["battery_pct"] == 10.0
+
+
+def test_a_first_move_refused_before_sending_commands_nothing(flying, link, tmp_path):
+    guard, _ = guarded(flying, tmp_path)  # a new guard: somebody else took off
+    on_read(flying, 2, lambda: setattr(link, "battery", 10))
+    answer = guard.propose("propose_goto_ned", GOTO)
+    assert answer["outcome"].startswith("aborted, no RTL sent: this guard is not flying the vehicle (")
+    assert link.sent == []
+
+
 def test_guard_sends_no_rtl_over_a_takeover_seen_before_sending_when_the_next_read_fails(flying, link, tmp_path):
     guard, records = guarded(flying, tmp_path)
     read, reads = flying.telemetry, []
