@@ -788,8 +788,9 @@ def test_the_server_command_line_passes_the_key_and_the_checkpoint_path(tmp_path
     class Stop(Exception):
         pass
 
-    def build(vehicle, policy, audit_path, checkpoint_key=None, checkpoint_path=None):
-        seen.append((audit_path, checkpoint_key, checkpoint_path))
+    def build(vehicle, policy, log):
+        seen.append((log.path, log._checkpoint_key, log.checkpoint_path))
+        log.close()
         raise Stop
 
     monkeypatch.setattr(server, "build_server", build)
@@ -801,9 +802,9 @@ def test_the_server_command_line_passes_the_key_and_the_checkpoint_path(tmp_path
         with pytest.raises(Stop):
             server.main()
     assert seen == [
-        (str(tmp_path / "a.jsonl"), None, None),
-        (str(tmp_path / "a.jsonl"), KEY, None),
-        (str(tmp_path / "a.jsonl"), b"from the environment", str(tmp_path / "c.json")),
+        (tmp_path / "a.jsonl", None, None),
+        (tmp_path / "a.jsonl", KEY, tmp_path / "a.jsonl.checkpoint.json"),
+        (tmp_path / "a.jsonl", b"from the environment", tmp_path / "c.json"),
     ]
     monkeypatch.setattr(sys, "argv", base + ["--checkpoint-path", str(tmp_path / "c.json")])
     with pytest.raises(SystemExit) as stop:

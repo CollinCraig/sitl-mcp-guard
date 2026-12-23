@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import threading
@@ -673,6 +674,7 @@ def test_policy_file_overrides_the_defaults(tmp_path):
     ('{"min_battery_pct": 101}', "min_battery_pct"),
     ('{"min_gps_fix": 9}', "min_gps_fix"),
     ('[50]', "one JSON object"),
+    ('{"max_radius_m": 10, "min_alt_m": 3, "max_radius_m": 500}', "repeats keys: max_radius_m$"),
     ('{"max_radius_m": 50', "Expecting"),
 ])
 def test_a_doubtful_policy_file_stops_the_server_at_startup(tmp_path, text, message):
@@ -692,7 +694,7 @@ def test_build_server_refuses_an_invalid_policy(tmp_path):
 
 
 @pytest.mark.parametrize("url", [
-    "udpin:127.0.0.1:14550", "udp:127.0.0.1:14550", "udpout:127.0.0.1:14551", "tcp:127.0.0.1:5760",
+    "udpin:127.0.0.1:14550", "udp:127.0.0.1:14550", "tcp:127.0.0.1:5760",
     "tcpin:localhost:5762", "udpin:localhost:1", "tcp:127.0.0.1:65535",
 ])
 def test_loopback_endpoints_are_accepted(url):
@@ -702,6 +704,7 @@ def test_loopback_endpoints_are_accepted(url):
 @pytest.mark.parametrize("url", [
     "/dev/ttyUSB0", "/dev/ttyACM0", "/dev/tty.usbmodem1", "COM3", "com7", "serial:/dev/ttyUSB0:57600",
     "udpin:0.0.0.0:14550", "udpin:192.168.1.10:14550", "udpout:10.0.0.5:14550", "tcp:example.com:5760",
+    "udpout:127.0.0.1:14551",  # cannot hear a heartbeat first, and pymavlink binds it to every interface on Windows
     "udpin:127.0.0.2:14550", "udpin:127.0.0.1.example.com:14550", "tcp:localhost.example.com:5760",
     "udpin:[::1]:14550", "udpin:127.0.0.1", "udpin:127.0.0.1:0", "udpin:127.0.0.1:65536", "udpin:127.0.0.1:port",
     "udpin:127.0.0.1:14550 ", " udpin:127.0.0.1:14550", "udpin:127.0.0.1:14550\n", "UDPIN:127.0.0.1:14550",
@@ -718,6 +721,16 @@ def test_the_command_line_refuses_a_non_loopback_vehicle_before_connecting(monke
     with pytest.raises(ValueError, match="refusing MAVLink endpoint '/dev/ttyUSB0'"):
         server.main()
     assert not (tmp_path / "a.jsonl").exists()
+
+
+def test_a_second_server_is_refused_before_it_opens_the_vehicle_link(monkeypatch, tmp_path):
+    # Connecting first would bind the same UDP port and take packets from the server that is flying.
+    sitl_mavlink = pytest.importorskip("sitl_mcp_guard.adapters.sitl_mavlink")
+    monkeypatch.setattr(sitl_mavlink, "SitlMavlinkVehicle", lambda *args: pytest.fail("connected to the vehicle"))
+    path = tmp_path / "a.jsonl"
+    monkeypatch.setattr(sys, "argv", ["sitl-mcp-guard", "--backend", "sitl", "--audit", str(path)])
+    with audit.AuditLog(path), pytest.raises(SystemExit, match="already open for writing"):
+        server.main()
 
 
 # ---- audit log ----
@@ -844,6 +857,7 @@ def test_audit_verify_command(airborne, capsys):
 
 def test_audit_verify_runs_as_a_module(airborne):
     command = [sys.executable, "-m", "sitl_mcp_guard.audit", "verify", str(airborne.audit_path)]
-    done = subprocess.run(command, capture_output=True, text=True)
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}  # this checkout
+    done = subprocess.run(command, capture_output=True, text=True, env=env)
     assert done.returncode == 0, done.stderr
     assert done.stdout.startswith("OK: ") and "2 records" in done.stdout

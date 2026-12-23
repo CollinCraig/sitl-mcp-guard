@@ -25,6 +25,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.stdio import stdio_server
 from mcp.shared.exceptions import MCPError
+from mcp.types import INTERNAL_ERROR, JSONRPCRequest
 from pydantic import StrictFloat, StrictInt, ValidationError
 
 from sitl_mcp_guard.adapters import Vehicle, require_loopback_url
@@ -71,6 +72,23 @@ def bound_json_integers(line: str) -> str:
     return _STRING_OR_NUMBER.sub(replace, line)
 
 
+def _refusal(line: str) -> str | None:
+    """Why the SDK will not run this line, when it is not JSON or is a tools/call it refuses. None otherwise.
+
+    The SDK drops such a line, or answers it with an error, before the server's middleware sees it.
+    """
+    try:
+        message = pydantic_core.from_json(line)
+        for part in message if isinstance(message, list) else [message]:
+            if isinstance(part, dict) and part.get("method") == "tools/call":
+                if part is not message:
+                    return "a JSON-RPC batch is not supported"
+                JSONRPCRequest.model_validate(part)  # a bad id, params or jsonrpc field, or no id at all
+    except ValueError as exc:
+        return str(exc)
+    return None
+
+
 async def _bounded_lines(lines, unreadable):
     """The lines of stdin, each passed through bound_json_integers before the SDK parses it.
 
@@ -78,11 +96,9 @@ async def _bounded_lines(lines, unreadable):
     """
     async for line in lines:
         line = bound_json_integers(line)
-        if line.strip():
-            try:
-                pydantic_core.from_json(line)
-            except ValueError as exc:
-                unreadable(line, str(exc))
+        reason = _refusal(line) if line.strip() else None
+        if reason is not None:
+            unreadable(line, reason)
         yield line
 
 
@@ -90,9 +106,20 @@ async def serve_stdio(server: MCPServer) -> None:
     """server.run("stdio"), with bound_json_integers between stdin and the SDK's parser."""
     stdin = anyio.wrap_file(TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"))
     recorder = anyio.create_task_group()  # the reader must not wait for the guard's lock
+    # One at a time and on a thread of their own. A burst of bad lines must not fill the worker
+    # threads and hold up trigger_rtl, or the RTL after the client has gone.
+    recording, leaving = anyio.CapacityLimiter(1), anyio.CapacityLimiter(1)
+
+    async def record(line: str, reason: str) -> None:
+        try:
+            await anyio.to_thread.run_sync(
+                server.guard.reject, "(unreadable message)", line[:2000], reason, limiter=recording
+            )
+        except AuditWriteError as exc:  # the guard has stopped the flight: the session itself goes on
+            print(f"sitl-mcp-guard: {exc}", file=sys.stderr, flush=True)
 
     def unreadable(line: str, reason: str) -> None:
-        recorder.start_soon(anyio.to_thread.run_sync, server.guard.reject, "(unreadable message)", line[:2000], reason)
+        recorder.start_soon(record, line, reason)
 
     async with recorder, stdio_server(stdin=_bounded_lines(stdin, unreadable)) as (read_stream, write_stream):
         lowlevel = server._lowlevel_server  # the same object MCPServer.run_stdio_async runs
@@ -100,7 +127,8 @@ async def serve_stdio(server: MCPServer) -> None:
             await lowlevel.run(read_stream, write_stream, lowlevel.create_initialization_options())
         finally:
             with anyio.CancelScope(shield=True):
-                await anyio.to_thread.run_sync(server.guard.client_gone)
+                await anyio.to_thread.run_sync(server.guard.client_gone, limiter=leaving)
+
 
 # A JSON number and nothing else. Without the strict types the SDK would turn true into 1.0
 # and "12" into 12.0 before the gate ever saw the value.
@@ -133,11 +161,21 @@ def build_server(
     checkpoint_key: bytes | str | None = None,
     checkpoint_path=None,
 ) -> MCPServer:
+    """Build the MCP server. audit_path is a path, or an AuditLog that is already open."""
     policy = SafetyPolicy() if policy is None else policy
     problem = policy_problem(policy)
     if problem is not None:
         raise ValueError(f"invalid safety policy: {problem}")
-    guard = Guard(vehicle, policy, AuditLog(audit_path, checkpoint_key, checkpoint_path))
+    if not isinstance(audit_path, AuditLog):
+        audit_path = AuditLog(audit_path, checkpoint_key, checkpoint_path)
+    guard = Guard(vehicle, policy, audit_path)
+
+    async def reject(ctx, reason: str) -> None:
+        params = ctx.params or {}
+        try:
+            await anyio.to_thread.run_sync(guard.reject, str(params.get("name")), params.get("arguments"), reason)
+        except AuditWriteError as exc:  # like propose() below: the agent must learn that the flight was stopped
+            raise MCPError(INTERNAL_ERROR, str(exc)) from exc
 
     async def audit_rejected_calls(ctx, call_next):
         """The SDK refuses a call with wrong argument types before any tool runs. Audit that as a DENY."""
@@ -147,16 +185,13 @@ def build_server(
             result = await call_next(ctx)  # a plain dict in the MCP wire shape
         except (MCPError, ValidationError) as exc:  # for example: arguments is not a JSON object
             if ctx.method == "tools/call" and not state["entered"]:
-                params = ctx.params or {}
-                await anyio.to_thread.run_sync(guard.reject, str(params.get("name")), params.get("arguments"), str(exc))
+                await reject(ctx, str(exc))
             raise
         finally:
             _call_state.reset(token)
         refused = isinstance(result, dict) and result.get("isError") and not state["entered"]
         if ctx.method == "tools/call" and refused:
-            params = ctx.params or {}
-            reason = str(result.get("content"))
-            await anyio.to_thread.run_sync(guard.reject, str(params.get("name")), params.get("arguments"), reason)
+            await reject(ctx, str(result.get("content")))
         return result
 
     def propose(tool: str, cmd: dict) -> dict:
@@ -178,7 +213,7 @@ def build_server(
     def get_telemetry() -> dict:
         """Read the vehicle state. Read-only."""
         _entered_tool()
-        return guard.telemetry() or {"error": "telemetry unavailable"}
+        return guard.telemetry(_cancelled) or {"error": "telemetry unavailable"}
 
     @server.tool()
     def get_safety_policy() -> dict:
@@ -225,8 +260,15 @@ def load_policy(path) -> SafetyPolicy:
     def refuse_constant(name: str):
         raise ValueError(f"policy file contains {name}, which is not a finite number")
 
+    def refuse_repeats(pairs: list) -> dict:
+        names = [name for name, _ in pairs]
+        repeated = sorted({name for name in names if names.count(name) > 1})
+        if repeated:  # json would keep the last value and drop the others without a word
+            raise ValueError(f"policy file repeats keys: {', '.join(repeated)}")
+        return dict(pairs)
+
     with open(path, encoding="utf-8") as handle:
-        data = json.load(handle, parse_constant=refuse_constant)
+        data = json.load(handle, parse_constant=refuse_constant, object_pairs_hook=refuse_repeats)
     if not isinstance(data, dict):
         raise ValueError("policy file must hold one JSON object")
     unknown = sorted(set(data) - {field.name for field in fields(SafetyPolicy)})
@@ -261,6 +303,13 @@ def main() -> None:
         _checkpoint_target(args.audit, args.checkpoint_path, args.key_file)
     if args.backend == "sitl":
         require_loopback_url(args.connect)  # checked before pymavlink is even imported
+    try:
+        # The writer lock comes before the vehicle. A second server on the same log must be refused before
+        # it opens the MAVLink port, where it would take packets away from the server that is flying.
+        log = AuditLog(args.audit, checkpoint_key, args.checkpoint_path)
+    except AuditConflictError as exc:
+        raise SystemExit(f"sitl-mcp-guard: {exc}") from None  # one line on stderr, exit status 1
+    if args.backend == "sitl":
         from sitl_mcp_guard.adapters.sitl_mavlink import SitlMavlinkVehicle
 
         vehicle: Vehicle = SitlMavlinkVehicle(args.connect, policy)
@@ -268,11 +317,7 @@ def main() -> None:
         from sitl_mcp_guard.adapters.fake_vehicle import FakeVehicle
 
         vehicle = FakeVehicle()
-    try:
-        server = build_server(vehicle, policy, args.audit, checkpoint_key, args.checkpoint_path)
-    except AuditConflictError as exc:
-        raise SystemExit(f"sitl-mcp-guard: {exc}") from None  # one line on stderr, exit status 1
-    anyio.run(serve_stdio, server)
+    anyio.run(serve_stdio, build_server(vehicle, policy, log))
 
 
 if __name__ == "__main__":

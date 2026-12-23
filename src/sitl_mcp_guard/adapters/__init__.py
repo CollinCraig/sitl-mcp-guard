@@ -5,7 +5,7 @@ from __future__ import annotations
 import re
 from typing import Protocol
 
-_LOOPBACK_URL = re.compile(r"(tcp|tcpin|udp|udpin|udpout):(127\.0\.0\.1|localhost):([0-9]{1,5})")
+_LOOPBACK_URL = re.compile(r"(tcp|tcpin|udp|udpin):(127\.0\.0\.1|localhost):([0-9]{1,5})")
 
 # What the guard tries, in this order and once each, when the vehicle does not confirm RTL.
 # LAND needs no position estimate, so it still works in the cases where Copter refuses RTL.
@@ -79,7 +79,7 @@ def require_loopback_url(url) -> str:
     match = _LOOPBACK_URL.fullmatch(url) if isinstance(url, str) else None
     if match is None or not 1 <= int(match.group(3)) <= 65535:
         raise ValueError(
-            f"refusing MAVLink endpoint {url!r}: only tcp, tcpin, udp, udpin or udpout on 127.0.0.1 or localhost "
+            f"refusing MAVLink endpoint {url!r}: only tcp, tcpin, udp or udpin on 127.0.0.1 or localhost "
             "is allowed (simulator on this machine only)"
         )
     return url

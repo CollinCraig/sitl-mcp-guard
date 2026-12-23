@@ -1,4 +1,4 @@
-"""Regression tests for four failure paths found by the December 2026 audit.
+"""Regression tests for the failure paths found by the December 2026 audits. The first four:
 
 1. An audit write that fails while the vehicle is flying must stop the flight, not strand it in GUIDED.
 2. An integer too large to print must not lose a request or an audit record.
@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import importlib.metadata
 import json
 import os
@@ -334,10 +335,15 @@ def _mcp_version() -> tuple[int, ...]:
 
 
 class StdioServer:
-    """The real server process on --backend fake, driven with raw JSON-RPC lines over its pipes."""
+    """The real server process on --backend fake, driven with raw JSON-RPC lines over its pipes.
 
-    def __init__(self, audit_path, cwd):
+    With a script, that Python code runs instead and gets the audit path as its argument.
+    """
+
+    def __init__(self, audit_path, cwd, script=None):
         command = [sys.executable, "-m", "sitl_mcp_guard.server", "--backend", "fake", "--audit", str(audit_path)]
+        if script is not None:
+            command = [sys.executable, "-c", script, str(audit_path)]
         env = {**os.environ, "PYTHONPATH": str(SRC)}
         self.process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                         stderr=subprocess.PIPE, cwd=cwd, env=env)
@@ -398,8 +404,8 @@ class StdioServer:
 def stdio(tmp_path):
     servers = []
 
-    def start(audit_path=None) -> StdioServer:
-        servers.append(StdioServer(audit_path or tmp_path / "audit.jsonl", tmp_path))
+    def start(audit_path=None, script=None) -> StdioServer:
+        servers.append(StdioServer(audit_path or tmp_path / "audit.jsonl", tmp_path, script))
         return servers[-1]
 
     yield start
@@ -517,6 +523,18 @@ def open_when_the_lock_is_free(path, timeout_s: float = 20.0) -> audit.AuditLog:
             if time.monotonic() >= deadline:
                 raise
             time.sleep(0.05)
+
+
+def test_a_symlink_to_the_log_takes_the_same_lock(tmp_path):
+    path, alias = tmp_path / "audit.jsonl", tmp_path / "latest.jsonl"
+    try:
+        alias.symlink_to(path)
+    except OSError:
+        pytest.skip("symlinks unavailable")
+    with audit.AuditLog(path) as log:
+        log.append({"event": "note"})
+        with pytest.raises(audit.AuditConflictError, match="already open for writing"):
+            audit.AuditLog(alias)
 
 
 def test_a_writer_in_another_process_is_refused_and_a_killed_holder_leaves_no_lock_behind(tmp_path):
@@ -847,3 +865,89 @@ def test_a_proposal_the_protocol_layer_refuses_is_still_audited(stdio, tmp_path,
     assert running.stop() == 0
     records = audit.read(tmp_path / "audit.jsonl")
     assert [(r["verdict"], r["rule"]) for r in records] == [("DENY", "rejected_before_gate")]
+
+
+@pytest.mark.parametrize("message", [
+    '{"jsonrpc":"2.0","id":null,"method":"tools/call","params":%s}',
+    '{"jsonrpc":"2.0","id":1.5,"method":"tools/call","params":%s}',
+    '{"jsonrpc":"1.0","id":1,"method":"tools/call","params":%s}',
+    '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":[%s]}',
+    '{"jsonrpc":"2.0","method":"tools/call","params":%s}',
+    '[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":%s}]',
+], ids=["null-id", "float-id", "version", "params", "no-id", "batch"])
+def test_a_tool_call_that_is_not_a_valid_request_is_audited(message):
+    refused = []
+
+    async def read():
+        async def lines():
+            yield message % '{"name":"propose_goto_ned","arguments":{"north_m":900,"east_m":0,"alt_m":10}}'
+            yield '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+            yield '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_telemetry"}}'
+            yield "\n"
+
+        return [line async for line in server._bounded_lines(lines(), lambda line, reason: refused.append((line, reason)))]
+
+    lines = asyncio.run(read())
+    assert len(lines) == 4  # the SDK still sees every line and answers it as it likes
+    assert [line for line, _ in refused] == lines[:1] and refused[0][1]
+
+
+def test_a_refused_call_with_a_dead_log_stops_the_flight_and_keeps_the_session(stdio, tmp_path):
+    running = stdio()
+    running.initialize()
+    assert "result" in running.call(1, "propose_takeoff", '{"alt_m":10}')
+    with open(tmp_path / "audit.jsonl", "ab") as handle:
+        handle.write(b"not from this writer")  # every later append is refused
+    # The protocol layer refuses this one. It used to end the whole server.
+    running.send('{"jsonrpc":"2.0","method":"tools/call","params":{"name":"propose_takeoff"}}')
+    deadline = time.monotonic() + 20
+    while json.loads(running.call(2, "get_telemetry", "{}")["result"]["content"][0]["text"])["mode"] != "RTL":
+        assert time.monotonic() < deadline, "the flight was not stopped"
+    # The schema refuses this one. The agent used to read "Internal server error" and nothing about the vehicle.
+    answer = running.call(3, "propose_takeoff", '{"alt_m":"ten"}')
+    assert "audit write failed" in answer["error"]["message"] and "already in RTL mode" in answer["error"]["message"]
+    assert running.stop() == 0
+
+
+# A hovering vehicle that is slow to read, like SITL with its 1 Hz heartbeat. It logs how many reads came before RTL.
+SLOW_VEHICLE = """
+import sys, time, anyio
+from sitl_mcp_guard.adapters.fake_vehicle import FakeVehicle
+from sitl_mcp_guard.server import build_server, serve_stdio
+
+class Slow(FakeVehicle):
+    reads = 0
+    def telemetry(self):
+        self.reads += 1
+        time.sleep(0.05)
+        return super().telemetry()
+    def rtl(self):
+        server.audit_log.append({"event": "note", "reads": self.reads})
+        return super().rtl()
+
+server = build_server(Slow(), None, sys.argv[1])
+server.guard.propose("propose_takeoff", {"type": "takeoff", "alt_m": 10})
+anyio.run(serve_stdio, server)
+"""
+
+
+@pytest.mark.parametrize("line", [
+    '{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":',
+    '{"jsonrpc":"2.0","id":%d,"method":"tools/call","params":{"name":"get_telemetry","arguments":{}}}',
+], ids=["unreadable", "telemetry"])
+def test_queued_messages_do_not_hold_up_the_rtl_after_the_client_has_gone(stdio, tmp_path, line):
+    running = stdio(script=SLOW_VEHICLE)
+    running.initialize()
+    for number in range(1, 41):
+        running.send(line % number)
+    assert running.stop() == 0
+    records = audit.read(tmp_path / "audit.jsonl")
+    reads = next(record["reads"] for record in records if record["event"] == "note")
+    assert reads < 30, f"RTL was sent after {reads} reads"
+    assert records[-1]["event"] == "outcome" or line.endswith(":")  # bad lines are still recorded after the RTL
+    assert sum(record.get("rule") == "rejected_before_gate" for record in records) == (40 if line.endswith(":") else 0)
+
+
+def test_a_telemetry_read_withdrawn_while_it_waited_is_skipped(bench):
+    bench.vehicle.telemetry = lambda: pytest.fail("the vehicle was read")
+    assert bench.guard.telemetry(lambda: True) is None

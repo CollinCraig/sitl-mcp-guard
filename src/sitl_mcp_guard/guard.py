@@ -57,9 +57,10 @@ class Guard:
         self._lock = threading.Lock()
         self._has_flown = False  # True once this guard has commanded a takeoff or a move
 
-    def telemetry(self) -> dict | None:
+    def telemetry(self, cancelled: Callable[[], bool] = lambda: False) -> dict | None:
+        """Read the vehicle. A read the caller withdrew while it waited is skipped: it only delays what comes next."""
         with self._lock:
-            return self._read_telemetry()
+            return None if cancelled() else self._read_telemetry()
 
     def propose(self, tool: str, cmd: dict, cancelled: Callable[[], bool] = lambda: False) -> dict:
         """Gate, audit and execute one command. cancelled() says whether the caller has withdrawn it.
