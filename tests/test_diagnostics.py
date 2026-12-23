@@ -1,6 +1,9 @@
 import hashlib
 import json
+import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -292,3 +295,13 @@ def test_a_tool_name_cannot_add_or_erase_timeline_lines(tmp_path, capsys):
     assert diagnostics.main([str(path)]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert len(lines) == 2 and "x\\x1b[2K\\r\\n009 forged \\u043e DENY" in lines[1]
+
+
+def test_a_reader_that_closes_the_pipe_early_gets_no_traceback():
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[1] / "src")}
+    log = Path(__file__).resolve().parents[1] / "evidence/sitl-fault-scenarios-2026-12-04/B/audit.jsonl"
+    command = [sys.executable, "-m", "sitl_mcp_guard.diagnostics", str(log)]
+    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env)
+    process.stdout.close()  # what "| head" does, before the first line is written
+    assert process.stderr.read() == b"" and process.wait(20) == 1
+    process.stderr.close()

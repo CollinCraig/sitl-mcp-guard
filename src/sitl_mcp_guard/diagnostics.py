@@ -7,6 +7,7 @@ against the same file snapshot that is rendered.
 import argparse
 import hashlib
 import json
+import os
 import sys
 import time
 from pathlib import Path
@@ -152,9 +153,14 @@ def main(argv=None):
     except (OSError, ValueError, KeyError, TypeError) as exc:
         print(f"FAILED: {exc}", file=sys.stderr)
         return 1
-    print(f"Verified {len(rows)} records, head SHA-256 {head}" + (" (checkpoint verified)" if key is not None else ""))
-    for line in lines:
-        print(printable(line))
+    try:
+        print(f"Verified {len(rows)} records, head SHA-256 {head}" + (" (checkpoint verified)" if key is not None else ""))
+        for line in lines:
+            print(printable(line))
+        sys.stdout.flush()
+    except OSError:  # the reader closed the pipe early, as "| head" does (EPIPE, or EINVAL on Windows)
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())  # keeps the flush at exit quiet
+        return 1
     return 0
 
 

@@ -118,7 +118,8 @@ def _now() -> str:
 
 
 def lock_path(log_path) -> Path:
-    return Path(f"{log_path}.lock")
+    """PATH.lock beside the real file, so a symlink or another spelling of the path takes the same lock."""
+    return Path(f"{os.path.realpath(log_path)}.lock")
 
 
 def _take_writer_lock(log_path: Path) -> int:
@@ -317,10 +318,12 @@ def default_checkpoint_path(log_path) -> Path:
 
 def _checkpoint_target(log_path, checkpoint_path, key_file=None) -> Path:
     target = default_checkpoint_path(log_path) if checkpoint_path is None else Path(checkpoint_path)
-    for source in (Path(log_path), key_file):
+    # The lock file counts too: replacing it would let a second writer take a lock on the new file.
+    for source in (Path(log_path), lock_path(log_path), key_file):
         if source is None:
             continue
-        if target.resolve() == source.resolve() or (target.exists() and source.exists() and target.samefile(source)):
+        same_path = os.path.realpath(target) == os.path.realpath(source)
+        if same_path or (target.exists() and source.exists() and target.samefile(source)):
             raise ValueError("audit checkpoint path conflicts with an input file")
     return target
 
@@ -416,11 +419,22 @@ def check_checkpoint(actual_count: int, actual_head: str, key, checkpoint_path) 
 
 
 def write_checkpoint(log_path, key, checkpoint_path=None) -> dict:
-    """Sign the current state of an intact log. A broken chain raises ValueError and nothing is written."""
+    """Sign the current state of an intact log. A broken chain raises ValueError and nothing is written.
+
+    Raises AuditConflictError while a writer has the log open. That writer may append and sign between
+    the scan and the store here, and this older checkpoint would then replace its newer one.
+    """
     key = _key_bytes(key)
-    count, head = scan(log_path)
-    target = _checkpoint_target(log_path, checkpoint_path)
-    return _store_checkpoint(target, key, count, head)
+    # A writer always has a lock file. Without one there is nothing to wait for, and nothing is left
+    # beside a log that is only being signed, which may sit in a read-only archive.
+    descriptor = _take_writer_lock(Path(log_path)) if lock_path(log_path).exists() else None
+    try:
+        count, head = scan(log_path)
+        target = _checkpoint_target(log_path, checkpoint_path)
+        return _store_checkpoint(target, key, count, head)
+    finally:
+        if descriptor is not None:
+            _drop_writer_lock(descriptor)
 
 
 def verify_checkpoint(log_path, key, checkpoint_path=None) -> tuple[int, str]:
@@ -456,7 +470,7 @@ def load_key(args: argparse.Namespace) -> bytes | None:
         value = os.environ.get(args.key_env)
         if not value:
             raise ValueError(f"environment variable {args.key_env} is not set or is empty")
-        return _key_bytes(value)
+        return _key_bytes(os.fsencode(value))  # on POSIX the exact bytes of the variable, valid UTF-8 or not
     return None
 
 
@@ -480,17 +494,21 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "checkpoint":
             target = _checkpoint_target(args.path, args.checkpoint, args.key_file)
             written = write_checkpoint(args.path, key, target)
-            print(f"OK: {args.path}: {written['record_count']} records, head {written['tail_sha256']} "
-                  f"(checkpoint written to {target})")
+            message = (f"OK: {args.path}: {written['record_count']} records, head {written['tail_sha256']} "
+                       f"(checkpoint written to {target})")
         elif key is not None:
             count, head = verify_checkpoint(args.path, key, args.checkpoint)
-            print(f"OK: {args.path}: {count} records, head {head} (checkpoint verified)")
+            message = f"OK: {args.path}: {count} records, head {head} (checkpoint verified)"
         else:
             count, head = scan(args.path)
-            print(f"OK: {args.path}: {count} records, chain intact, head sha256 {head}")
-    except (OSError, ValueError) as exc:
+            message = f"OK: {args.path}: {count} records, chain intact, head sha256 {head}"
+    except (OSError, ValueError, AuditConflictError) as exc:
         print(f"FAILED: {args.path}: {exc}", file=sys.stderr)
         return 1
+    # A path the console cannot show is escaped. UnicodeEncodeError is a ValueError: raised in the block
+    # above, it would report an intact log as FAILED.
+    encoding = sys.stdout.encoding or "utf-8"
+    print(message.encode(encoding, "backslashreplace").decode(encoding))
     return 0
 
 

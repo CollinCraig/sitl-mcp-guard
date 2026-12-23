@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import io
 import json
 import os
 import sys
@@ -437,7 +438,55 @@ def test_write_checkpoint_signs_an_existing_log_and_refuses_a_broken_one(tmp_pat
     assert audit.default_checkpoint_path(path).read_bytes() == before
     with pytest.raises(OSError):
         audit.write_checkpoint(tmp_path / "missing.jsonl", KEY)
+    assert not audit.lock_path(tmp_path / "missing.jsonl").exists()
     assert not audit.default_checkpoint_path(tmp_path / "missing.jsonl").exists()
+
+
+def test_signing_is_refused_while_a_writer_has_the_log_open(tmp_path, key_file, capsys):
+    # The writer could append and sign between the scan and the store, and the older checkpoint would win.
+    path = tmp_path / "audit.jsonl"
+    log = write_log(path, checkpoint_key=KEY)
+    before = checkpoint_of(path)
+    with pytest.raises(audit.AuditConflictError, match="already open for writing"):
+        audit.write_checkpoint(path, KEY)
+    assert audit.main(["checkpoint", path, "--key-file", key_file]) == 1
+    assert capsys.readouterr().err.startswith("FAILED: ") and checkpoint_of(path) == before
+    log.close()
+    assert audit.main(["checkpoint", path, "--key-file", key_file]) == 0
+    audit.AuditLog(path, checkpoint_key=KEY).close()  # signing released the lock
+
+
+@pytest.mark.parametrize("opened_by", ["writer", "signer"])
+def test_the_checkpoint_cannot_replace_the_lock_file(tmp_path, opened_by):
+    path = tmp_path / "audit.jsonl"
+    write_log(path).close()
+    with pytest.raises(ValueError, match="conflicts with an input file"):
+        if opened_by == "writer":
+            audit.AuditLog(path, checkpoint_key=KEY, checkpoint_path=audit.lock_path(path))
+        else:
+            audit.write_checkpoint(path, KEY, audit.lock_path(path))
+    assert audit.lock_path(path).read_bytes() == b""
+
+
+def test_an_intact_log_is_ok_when_the_console_cannot_show_its_path(tmp_path, key_file, monkeypatch):
+    path = tmp_path / "log-\N{GREEK CAPITAL LETTER OMEGA}.jsonl"
+    write_log(path).close()
+    for arguments in (["verify", path], ["checkpoint", path, "--key-file", key_file], ["verify", path, "--key-file", key_file]):
+        raw = io.BytesIO()
+        monkeypatch.setattr(sys, "stdout", io.TextIOWrapper(raw, encoding="cp1252"))
+        assert audit.main(arguments) == 0
+        sys.stdout.flush()
+        assert raw.getvalue().startswith(b"OK: ") and b"log-\\u03a9.jsonl: 3 records" in raw.getvalue()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="environment variables are text on Windows")
+def test_a_key_that_is_not_utf8_is_the_same_from_a_file_and_from_the_environment(tmp_path, monkeypatch):
+    path, key_file = tmp_path / "audit.jsonl", tmp_path / "raw.key"
+    write_log(path).close()
+    key_file.write_bytes(b"sec\xffret\n")
+    monkeypatch.setenv("GUARD_TEST_KEY", os.fsdecode(b"sec\xffret"))
+    assert audit.main(["checkpoint", path, "--key-file", key_file]) == 0
+    assert audit.main(["verify", path, "--key-env", "GUARD_TEST_KEY"]) == 0
 
 
 def test_an_empty_log_can_be_signed_and_verified(tmp_path):
@@ -445,6 +494,7 @@ def test_an_empty_log_can_be_signed_and_verified(tmp_path):
     path.write_bytes(b"")
     assert audit.write_checkpoint(path, KEY)["tail_sha256"] == audit.GENESIS
     assert audit.verify_checkpoint(path, KEY) == (0, audit.GENESIS)
+    assert not audit.lock_path(path).exists()  # signing alone leaves nothing but the checkpoint
 
 
 # ---- opening a log with a key ----
