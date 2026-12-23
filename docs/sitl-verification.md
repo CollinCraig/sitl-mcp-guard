@@ -20,7 +20,7 @@ Test modules:
 - `tests/test_sitl_mavlink_offline.py`: `SitlMavlinkVehicle` behavior over a fake MAVLink link (including mid-move mode takeover, disarm, missing `GLOBAL_POSITION_INT`, fence check after arming, and busy-link deadline guards).
 - `tests/test_diagnostics.py` and `tests/test_fault_scenarios.py`: timeline rendering, `sitl-log-triage` export, and replay checks over the recorded SITL fault audits.
 - `tests/test_sitl_mavlink_sockets.py`: the same adapter over real loopback sockets, for what `pymavlink` itself does with other heartbeats, closed connections and restarts.
-- `tests/test_audit_hardening.py`: stop on audit write failure, oversized integers, refused requests, single-writer lock, RTL fallback, cancelled calls, and client disconnect.
+- `tests/test_audit_hardening.py`: stop on audit write failure, oversized integers, refused requests, single-writer lock, RTL fallback, cancelled calls, client disconnect, and leaving somebody else's flight alone.
 - `tests/test_audit_checkpoint.py`: signed checkpoint creation, verification, key handling, crash recovery, and tamper cases.
 - `tests/test_properties.py`: Hypothesis property tests.
 

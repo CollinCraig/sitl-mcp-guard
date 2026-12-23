@@ -122,10 +122,12 @@ Start reading at [safety_gate.py](src/sitl_mcp_guard/safety_gate.py).
 - **RTL always passes the gate.** If Copter does not confirm RTL, the guard
   tries `LAND`, `BRAKE`, then `LOITER`, once each.
 - **No client, no flight.** If the MCP session ends while a vehicle this
-  server has flown is still armed in `GUIDED`, the guard sends RTL, with the
-  same fallback. It leaves any other mode alone.
+  server is flying is still armed in `GUIDED`, the guard sends RTL before
+  any call that still waits, with the same fallback.
 - **No log, no flight.** If an audit write fails, nothing else is sent and
   the flight is stopped as in an abort.
+- **Only its own flight.** The guard never sends an automatic RTL to a
+  vehicle it has not flown, or one that a pilot has taken over.
 
 ## What the gate checks
 
