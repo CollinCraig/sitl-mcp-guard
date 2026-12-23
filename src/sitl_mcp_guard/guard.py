@@ -38,6 +38,9 @@ from sitl_mcp_guard.audit import AuditLog
 from sitl_mcp_guard.safety_gate import GateDecision, SafetyPolicy, evaluate
 
 
+NOT_FLYING = "no RTL sent: this guard is not flying the vehicle"
+
+
 class AuditWriteError(RuntimeError):
     """An audit record could not be written. The message says what was done with the vehicle."""
 
@@ -106,7 +109,7 @@ class Guard:
             if decision is None or decision.allowed and withdrawn():
                 decision = GateDecision(False, "cancelled", "the client cancelled this call or left before it started")
             record = {"event": "proposal", "tool": tool, "proposal": cmd, **_verdict(decision), "telemetry": telemetry}
-            self._record(tool, record)
+            self._record(tool, record, withdrawn=withdrawn)
             result = {"verdict": record["verdict"], "rule": decision.rule, "reason": decision.reason}
             if decision.allowed:
                 result.update(self._execute(tool, decision.sanitized_cmd, withdrawn))
@@ -114,6 +117,7 @@ class Guard:
 
     def reject(self, tool: str, arguments, reason: str, rule: str = "rejected_before_gate") -> None:
         """Record a call that was refused before it reached the gate (for example by the MCP schema)."""
+        withdrawn = lambda: self._gone or rule == "cancelled"  # noqa: E731
         with self._turn():
             self._record(
                 tool,
@@ -125,17 +129,22 @@ class Guard:
                     "rule": rule,
                     "reason": reason,
                     "sanitized_cmd": None,
-                    "telemetry": None if self._gone else self._read_telemetry(),
+                    "telemetry": None if withdrawn() else self._read_telemetry(),
                 },
+                withdrawn=withdrawn,
             )
+
+    def client_leaving(self) -> None:
+        """The client has disconnected. From now on client_gone(), which must follow, goes before every waiting call."""
+        with self._turns:
+            self._gone = self._leaving = True
 
     def client_gone(self) -> None:
         """The client disconnected. A vehicle this guard is flying is not left in GUIDED with nobody in charge.
 
         Waits only for the call that is running. The calls behind it are withdrawn from this moment.
         """
-        with self._turns:
-            self._gone = self._leaving = True
+        self.client_leaving()
         try:
             with self._turn(first=True):
                 telemetry = self._read_telemetry() if self._owns_flight else None
@@ -164,7 +173,9 @@ class Guard:
             self._owns_flight = owned
             raise
 
-    def _record(self, tool: str, record: dict, flight_stopped: bool = False, **extra) -> None:
+    def _record(
+        self, tool: str, record: dict, flight_stopped: bool = False, withdrawn=lambda: False, **extra
+    ) -> None:
         """Append one audit record. When that fails, stop the flight and raise AuditWriteError.
 
         The log can fail in the middle of a mission: a full disk, a locked file, a checkpoint that
@@ -174,6 +185,10 @@ class Guard:
 
         flight_stopped is True for the outcome of a command that already stopped the flight or
         handed it over (an abort, an RTL). Nothing more is commanded then.
+
+        withdrawn() is True for a call the client no longer waits for. It is asked when the log has
+        failed. If the flight is not this guard's either, there is nothing to stop, and the vehicle
+        is not read.
 
         After stopping, one outcome record is tried, because some failures do not last. Whether
         or not it is written, the call ends with AuditWriteError: its audit trail has a gap.
@@ -185,12 +200,14 @@ class Guard:
             if flight_stopped:
                 raise AuditWriteError(f"{why}; outcome not recorded: {record.get('status')}") from exc
             trigger = record.get("telemetry")
-            action, detail, found = self._stop_flight(trigger)
+            unread = not self._owns_flight and withdrawn()
+            action, detail, found = (NOT_FLYING, "", {}) if unread else self._stop_flight(trigger)
             status = f"aborted, {action} ({why}{detail})"
             try:
                 self.audit.append({
                     "event": "outcome", "tool": tool, "status": status, "abort_rule": "audit_failure",
-                    "abort_trigger_telemetry": trigger, **extra, **found, "telemetry": self._read_telemetry(),
+                    "abort_trigger_telemetry": trigger, **extra, **found,
+                    "telemetry": None if unread else self._read_telemetry(),
                 })
             except Exception:
                 pass  # the caller still learns what was done: it is in the error below
@@ -300,7 +317,7 @@ class Guard:
             self._owns_flight = False
             return f"no RTL sent: {taken}", "", found
         if not self._owns_flight:
-            return "no RTL sent: this guard is not flying the vehicle", "", found
+            return NOT_FLYING, "", found
         try:
             self.vehicle.rtl()
         except Exception as exc:

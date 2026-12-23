@@ -88,66 +88,41 @@ def _tool_call(line: str) -> JSONRPCRequest | None:
     return None
 
 
-async def _bounded_lines(lines, unreadable, called, ended):
+async def _bounded_lines(lines, unreadable, ended):
     """The lines of stdin, each passed through bound_json_integers before the SDK parses it.
 
     unreadable(line, reason) is told about a line the SDK's parser refuses: it never becomes a call.
-    called(request) is told about every other tools/call, and ended() about the end of stdin.
+    ended() is told about the end of stdin. _incoming_call is set for each line.
     """
     async for line in lines:
         line = bound_json_integers(line)
+        request = None
         try:
             request = _tool_call(line) if line.strip() else None
         except ValueError as exc:
             unreadable(line, str(exc))
-        else:
-            if request is not None:
-                called(request)
+        _incoming_call.set(None if request is None else {"params": request.params or {}, "handled": False})
         yield line
     ended()
 
 
-class _UnseenCalls:
-    """The tools/call requests that were read and have not reached the server's middleware.
-
-    The SDK answers some with an error before that, for example a request of the 2026-07-28 protocol on
-    a connection that was opened with an older one. Such a call must be audited too, and only once.
-    A client may use one id twice, so each id has a list, and the parameters tell the calls apart.
-    """
-
-    def __init__(self):
-        self._params: dict[int | str, list[dict | None]] = {}
-
-    def add(self, request: JSONRPCRequest) -> None:
-        self._params.setdefault(request.id, []).append(request.params)
-
-    def seen(self, request_id, params) -> None:
-        waiting = self._params.get(request_id, [])
-        self._take(request_id, waiting.index(params) if params in waiting else 0)
-
-    def refused(self, request_id) -> dict | None:
-        """The parameters of the call this error answers. None when the middleware has it, or it is no tools/call."""
-        return self._take(request_id, 0)
-
-    def _take(self, request_id, index: int) -> dict | None:
-        waiting = self._params.get(request_id)
-        if not waiting:
-            return None
-        params = waiting.pop(index)
-        if not waiting:
-            del self._params[request_id]
-        return params or {}
+# The tools/call on the line of stdin that a task works on, or None: {"params": ..., "handled": bool}.
+# The SDK runs each request in a copy of the context its line was read in, and sends the answer from
+# there. So an error is matched with the very message that caused it, whatever ids the client reuses.
+# The SDK answers some calls with an error before the server's middleware sees them, for example a request
+# of the 2026-07-28 protocol on a connection that was opened with an older one. handled stays False then.
+_incoming_call: ContextVar[dict | None] = ContextVar("sitl_mcp_guard_incoming_call", default=None)
 
 
 class _WatchedStream:
-    """The SDK's write stream. on_error(request_id, message) is told about each error before it is sent."""
+    """The SDK's write stream. on_error(message) is told about each error before it is sent, by the task that sends it."""
 
     def __init__(self, stream, on_error):
         self._stream, self._on_error = stream, on_error
 
     async def send(self, item) -> None:
         if isinstance(item.message, JSONRPCError):
-            self._on_error(item.message.id, item.message.error.message)
+            self._on_error(item.message.error.message)
         await self._stream.send(item)
 
     async def aclose(self) -> None:
@@ -186,10 +161,11 @@ async def serve_stdio(server: MCPServer) -> None:
     def unreadable(line: str, reason: str) -> None:
         recorder.start_soon(record, "(unreadable message)", line[:2000], reason)
 
-    def error_sent(request_id, reason: str) -> None:
-        params = server.unseen_calls.refused(request_id)
-        if params is not None:
-            recorder.start_soon(record, str(params.get("name")), params.get("arguments"), reason)
+    def error_sent(reason: str) -> None:
+        call = _incoming_call.get()
+        if call is not None and not call["handled"]:
+            call["handled"] = True
+            recorder.start_soon(record, str(call["params"].get("name")), call["params"].get("arguments"), reason)
 
     async def go_home() -> None:
         with anyio.CancelScope(shield=True):
@@ -203,9 +179,10 @@ async def serve_stdio(server: MCPServer) -> None:
         nonlocal left
         if not left:
             left = True
+            server.guard.client_leaving()  # now, not when the thread starts: no waiting call may slip in before it
             recorder.start_soon(go_home)
 
-    lines = _bounded_lines(stdin_lines(), unreadable, server.unseen_calls.add, leave)
+    lines = _bounded_lines(stdin_lines(), unreadable, leave)
     async with recorder, stdio_server(stdin=lines) as (read_stream, write_stream):
         lowlevel = server._lowlevel_server  # the same object MCPServer.run_stdio_async runs
         watched = _WatchedStream(write_stream, error_sent)
@@ -259,7 +236,6 @@ def build_server(
     if not isinstance(audit_path, AuditLog):
         audit_path = AuditLog(audit_path, checkpoint_key, checkpoint_path)
     guard = Guard(vehicle, policy, audit_path)
-    unseen_calls = _UnseenCalls()
 
     async def reject(ctx, reason: str, rule: str = "rejected_before_gate") -> None:
         params = ctx.params or {}
@@ -276,8 +252,9 @@ def build_server(
         So is a proposal that was cancelled while it waited for a worker thread: its tool never runs.
         A trigger_rtl cancelled there is still sent, like one that already waits for the guard.
         """
-        if ctx.method == "tools/call":
-            unseen_calls.seen(ctx.request_id, ctx.params)
+        call = _incoming_call.get()
+        if call is not None:
+            call["handled"] = True
         state = {"entered": False}
         token = _call_state.set(state)
         try:
@@ -316,7 +293,6 @@ def build_server(
     # on the same log in one process closes the first log here: server.audit_log.close().
     server.audit_log = guard.audit
     server.guard = guard
-    server.unseen_calls = unseen_calls
 
     @server.tool()
     def get_telemetry() -> dict:
