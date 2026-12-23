@@ -177,9 +177,14 @@ class SitlMavlinkVehicle:
         )
 
     def _drain(self, deadline: float) -> None:
-        """Drop everything already queued on the link, so later reads only see new messages."""
-        while time.monotonic() < deadline and self.master.recv_match(blocking=False) is not None:
-            pass
+        """Drop everything already queued on the link, so later reads only see new messages.
+
+        recv_match also returns None for a datagram that completes no message (empty or cut off),
+        with older messages still queued behind it. Only a socket with nothing to read is drained.
+        """
+        while time.monotonic() < deadline:
+            if self.master.recv_match(blocking=False) is None and not self.master.select(0):
+                return
 
     def _fresh(self, names, timeout_s: float = 3.0, track_speed: bool = False) -> dict:
         """Drop everything already queued, then wait for one new message of each named type."""

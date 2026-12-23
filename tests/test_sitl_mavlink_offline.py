@@ -98,11 +98,16 @@ class FakeLink:
             self.inbox.extend(self._state())
         while self.inbox:
             message = self.inbox.popleft()
+            if message is None:  # a datagram without a complete message, as pymavlink reports it
+                return None
             if wanted is None or message.get_type() in wanted:
                 return message
         if blocking:
             self.clock.now += timeout or 0.0
         return None
+
+    def select(self, timeout):
+        return bool(self.inbox)
 
     def command_long_send(self, system, component, command, confirmation, *params):
         self.sent.append(("command", command, params))
@@ -734,3 +739,9 @@ def test_guard_stops_after_four_refused_mode_requests(flying, link, tmp_path):
         MODES["RTL"], MODES["LAND"], MODES["BRAKE"], MODES["LOITER"],
     ]
     assert link.custom_mode == MODES["GUIDED"] and answer["fallback_mode"] is None
+
+
+def test_a_datagram_without_a_message_does_not_end_the_drain(flying, link):
+    link.inbox.extend([None, *link._state()])  # queued long ago, while the battery was still full
+    link.battery = 10
+    assert flying.telemetry()["battery_pct"] == 10.0

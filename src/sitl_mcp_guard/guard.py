@@ -25,6 +25,7 @@ once each. That is at most four mode commands, never a retry loop.
 from __future__ import annotations
 
 import threading
+from collections.abc import Callable
 
 from sitl_mcp_guard.adapters import FALLBACK_MODES, FlightStateChanged, Vehicle
 from sitl_mcp_guard.audit import AuditLog
@@ -54,20 +55,27 @@ class Guard:
         self.policy = policy
         self.audit = audit
         self._lock = threading.Lock()
+        self._has_flown = False  # True once this guard has commanded a takeoff or a move
 
     def telemetry(self) -> dict | None:
         with self._lock:
             return self._read_telemetry()
 
-    def propose(self, tool: str, cmd: dict) -> dict:
+    def propose(self, tool: str, cmd: dict, cancelled: Callable[[], bool] = lambda: False) -> dict:
+        """Gate, audit and execute one command. cancelled() says whether the caller has withdrawn it.
+
+        It is asked after the wait for the lock and before every grid leg. A cancelled RTL still runs.
+        """
         with self._lock:
             telemetry = self._read_telemetry()
             decision = evaluate(cmd, telemetry, self.policy)
+            if decision.allowed and cmd["type"] != "rtl" and cancelled():
+                decision = GateDecision(False, "cancelled", "the client cancelled this call before it started")
             record = {"event": "proposal", "tool": tool, "proposal": cmd, **_verdict(decision), "telemetry": telemetry}
             self._record(tool, record)
             result = {"verdict": record["verdict"], "rule": decision.rule, "reason": decision.reason}
             if decision.allowed:
-                result.update(self._execute(tool, decision.sanitized_cmd))
+                result.update(self._execute(tool, decision.sanitized_cmd, cancelled))
             return result
 
     def reject(self, tool: str, arguments, reason: str) -> None:
@@ -86,6 +94,16 @@ class Guard:
                     "telemetry": self._read_telemetry(),
                 },
             )
+
+    def client_gone(self) -> None:
+        """The client disconnected. A vehicle this guard has flown is not left in GUIDED with nobody in charge."""
+        with self._lock:
+            if not self._has_flown:
+                return
+            telemetry = self._read_telemetry()
+            if self._usable_abort_state(telemetry) and self._taken_over(telemetry) is not None:
+                return  # disarmed, or already in RTL, LAND or a pilot's mode
+            self._abort("client_disconnect", "the MCP client went away", "client_gone", telemetry)
 
     def _read_telemetry(self) -> dict | None:
         try:
@@ -125,11 +143,12 @@ class Guard:
                 pass  # the caller still learns what was done: it is in the error below
             raise AuditWriteError(status) from exc
 
-    def _execute(self, tool: str, cmd: dict) -> dict:
+    def _execute(self, tool: str, cmd: dict, cancelled: Callable[[], bool]) -> dict:
         if cmd["type"] == "inspection_grid":
-            return self._fly_grid(tool, cmd)
+            return self._fly_grid(tool, cmd, cancelled)
         if cmd["type"] == "rtl":
             return self._rtl(tool)
+        self._has_flown = True
         try:
             if cmd["type"] == "takeoff":
                 self.vehicle.takeoff(cmd["alt_m"])
@@ -150,16 +169,20 @@ class Guard:
             return self._outcome(tool, f"{action} ({'; '.join(errors)})", flight_stopped=True, fallback_mode=mode)
         return self._outcome(tool, confirmed, flight_stopped=True)
 
-    def _fly_grid(self, tool: str, cmd: dict) -> dict:
+    def _fly_grid(self, tool: str, cmd: dict, cancelled: Callable[[], bool]) -> dict:
         """Fly an approved grid. Every leg is gated again on fresh telemetry just before it is sent.
 
         The whole mission passed the gate from the planned waypoints. Here each leg is checked
         from where the vehicle really is, so a short arrival cannot stretch the next leg past
         the step limit, and a change of health or flight mode stops the mission.
         """
+        self._has_flown = True
         flown = 0
         for index, point in enumerate(cmd["waypoints"]):
             telemetry = self._read_telemetry()
+            if cancelled():
+                return self._abort(tool, f"before waypoint {index}: the client cancelled this call", "cancelled",
+                                   telemetry, legs_flown=flown)
             leg = evaluate({"type": "continue_mission"}, telemetry, self.policy)
             if leg.allowed:
                 leg = evaluate({"type": "goto_ned", **point, "speed_mps": cmd["speed_mps"]}, telemetry, self.policy)

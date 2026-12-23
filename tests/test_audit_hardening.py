@@ -410,9 +410,11 @@ def test_a_call_with_an_oversized_integer_is_answered_and_audited_over_stdio(std
         ("proposal", "DENY", "rejected_before_gate"), ("proposal", "DENY", "rejected_before_gate"),
         ("proposal", "DENY", "rejected_before_gate"), ("proposal", "DENY", "rejected_before_gate"),
         ("proposal", "ALLOW", "ok"), ("outcome", None, None), ("proposal", "DENY", "non_finite"),
+        ("outcome", None, None),  # the client left with the vehicle in the air
     ]
+    assert records[-1]["abort_rule"] == "client_gone"
     assert records[2]["proposal"] == {"alt_m": "<number with 5000 integer digits: too large to read>"}
-    assert audit.verify(path) == 7
+    assert audit.verify(path) == 8
 
 
 # ---- 3. one writer per audit log ----
@@ -531,7 +533,8 @@ def test_a_second_server_process_on_the_same_audit_log_exits_and_the_first_keeps
     answer = first.call(2, "propose_goto_ned", '{"north_m":10,"east_m":0,"alt_m":10}')
     assert json.loads(answer["result"]["content"][0]["text"])["outcome"] == "completed"
     assert first.stop() == 0
-    assert [r["seq"] for r in audit.read(path)] == [0, 1, 2, 3] and audit.verify(path) == 4
+    # Record 4: the first client left with the vehicle in the air.
+    assert [r["seq"] for r in audit.read(path)] == [0, 1, 2, 3, 4] and audit.verify(path) == 5
 
     third = stdio(path)  # after the first one stopped, the next server starts on the same log
     third.initialize()
@@ -749,3 +752,60 @@ def test_the_fake_vehicle_refuses_a_mode_that_is_not_a_fallback():
     with pytest.raises(ValueError, match="not a fallback mode"):
         vehicle.fallback_mode("STABILIZE")
     assert vehicle.fallback_mode("BRAKE") == "brake_mode_confirmed" and vehicle.mode == "BRAKE"
+
+
+# ---- cancelled calls ----
+
+
+def test_a_call_cancelled_while_it_waited_is_denied_and_audited(bench):
+    assert bench.guard.propose("propose_goto_ned", GOTO, lambda: True)["rule"] == "cancelled"
+    assert bench.vehicle.calls == [] and bench.records()[-1]["rule"] == "cancelled"
+
+
+def test_a_cancelled_grid_stops_before_the_next_leg_and_goes_home(bench):
+    answers = iter([False, False, True])
+    answer = bench.guard.propose("propose_inspection_grid", GRID, lambda: next(answers))
+    assert (answer["abort_rule"], answer["legs_flown"]) == ("cancelled", 1)
+    assert bench.vehicle.calls == [LEG_1, ("rtl",)]
+
+
+def test_a_cancelled_rtl_is_still_sent(bench):
+    assert bench.guard.propose("trigger_rtl", {"type": "rtl"}, lambda: True)["outcome"] == "rtl_mode_confirmed"
+
+
+# ---- a client that goes away ----
+
+
+def test_a_vehicle_in_guided_is_sent_home_when_the_client_goes_away(bench):
+    bench.guard.client_gone()
+    assert bench.vehicle.calls == [("rtl",)] and bench.records()[-1]["abort_rule"] == "client_gone"
+
+
+@pytest.mark.parametrize("mode", ["RTL", "LAND", "LOITER"])
+def test_a_client_that_goes_away_does_not_override_another_mode(bench, mode):
+    bench.vehicle.inject_mode_change(mode)
+    bench.guard.client_gone()
+    assert bench.vehicle.calls == []
+
+
+def test_a_client_that_never_flew_leaves_the_vehicle_alone(tmp_path):
+    vehicle = FakeVehicle()
+    vehicle.armed, vehicle.mode = True, "GUIDED"
+    with audit.AuditLog(tmp_path / "audit.jsonl") as log:
+        Guard(vehicle, SafetyPolicy(), log).client_gone()
+    assert vehicle.calls == []
+
+
+@pytest.mark.parametrize("tool, arguments", [
+    ("propose_goto_ned", "[900,0,10]"),
+    ("propose_takeoff", '"900"'),
+    ("propose_inspection_grid", '{"waypoints":[{"north_m":"\\ud800","east_m":0,"alt_m":10}]}'),
+    ("propose_inspection_grid", '{"waypoints":[{"north_m":%s,"east_m":0,"alt_m":10}]}' % ("[" * 300 + "]" * 300)),
+], ids=["list", "string", "surrogate", "deep"])
+def test_a_proposal_the_protocol_layer_refuses_is_still_audited(stdio, tmp_path, tool, arguments):
+    running = stdio()
+    running.initialize()
+    assert "error" in running.call(1, tool, arguments)
+    assert running.stop() == 0
+    records = audit.read(tmp_path / "audit.jsonl")
+    assert [(r["verdict"], r["rule"]) for r in records] == [("DENY", "rejected_before_gate")]

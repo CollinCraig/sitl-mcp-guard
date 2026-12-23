@@ -27,6 +27,11 @@ def compact(value):
     return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
+def printable(text):
+    """ASCII without control characters. A tool name is the client's own text: it must not add or erase lines."""
+    return "".join(c if " " <= c <= "~" else c.encode("unicode_escape").decode("ascii") for c in text)
+
+
 def describe(row):
     event = row["event"]
     if event in ("proposal", "leg"):
@@ -149,7 +154,7 @@ def main(argv=None):
         return 1
     print(f"Verified {len(rows)} records, head SHA-256 {head}" + (" (checkpoint verified)" if key is not None else ""))
     for line in lines:
-        print(line)
+        print(printable(line))
     return 0
 
 

@@ -118,6 +118,9 @@ Start reading at [safety_gate.py](src/sitl_mcp_guard/safety_gate.py).
   guard stops the mission and sends no automatic RTL.
 - **RTL always passes the gate.** If Copter does not confirm RTL, the guard
   tries `LAND`, `BRAKE`, then `LOITER`, once each.
+- **No client, no flight.** If the MCP session ends while a vehicle this
+  server has flown is still armed in `GUIDED`, the guard sends RTL, with the
+  same fallback. It leaves any other mode alone.
 - **No log, no flight.** If an audit write fails, nothing else is sent and
   the flight is stopped as in an abort.
 
@@ -180,7 +183,8 @@ log.
 | [C. GPS loss](evidence/sitl-fault-scenarios-2026-12-04/C/) | fix drops from 6 to 1, EKF still healthy | denied the next goto with `gps_fix`, sent 0 position targets |
 
 Changes after those runs (takeover hardening, signed checkpoints, property
-tests, RTL fallback, stop on audit failure) are verified offline only.
+tests, RTL fallback, stop on audit failure, stop on cancel or disconnect) are
+verified offline only.
 Method and provenance: [docs/sitl-verification.md](docs/sitl-verification.md).
 
 ## Limits

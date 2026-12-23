@@ -9,6 +9,7 @@ Run on SITL:  python -m sitl_mcp_guard.server --backend sitl --connect udpin:127
 from __future__ import annotations
 
 import argparse
+import asyncio
 import json
 import re
 import sys
@@ -17,11 +18,14 @@ from dataclasses import asdict, fields
 from io import TextIOWrapper
 
 import anyio
+import anyio.from_thread
 import anyio.to_thread
+import pydantic_core
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.stdio import stdio_server
-from pydantic import StrictFloat, StrictInt
+from mcp.shared.exceptions import MCPError
+from pydantic import StrictFloat, StrictInt, ValidationError
 
 from sitl_mcp_guard.adapters import Vehicle, require_loopback_url
 from sitl_mcp_guard.audit import AuditConflictError, AuditLog, _checkpoint_target, add_key_arguments, load_key
@@ -67,18 +71,36 @@ def bound_json_integers(line: str) -> str:
     return _STRING_OR_NUMBER.sub(replace, line)
 
 
-async def _bounded_lines(lines):
-    """The lines of stdin, each passed through bound_json_integers before the SDK parses it."""
+async def _bounded_lines(lines, unreadable):
+    """The lines of stdin, each passed through bound_json_integers before the SDK parses it.
+
+    unreadable(line, reason) is told about a line the SDK's parser refuses: it never becomes a call.
+    """
     async for line in lines:
-        yield bound_json_integers(line)
+        line = bound_json_integers(line)
+        if line.strip():
+            try:
+                pydantic_core.from_json(line)
+            except ValueError as exc:
+                unreadable(line, str(exc))
+        yield line
 
 
 async def serve_stdio(server: MCPServer) -> None:
     """server.run("stdio"), with bound_json_integers between stdin and the SDK's parser."""
     stdin = anyio.wrap_file(TextIOWrapper(sys.stdin.buffer, encoding="utf-8", errors="replace"))
-    async with stdio_server(stdin=_bounded_lines(stdin)) as (read_stream, write_stream):
+    recorder = anyio.create_task_group()  # the reader must not wait for the guard's lock
+
+    def unreadable(line: str, reason: str) -> None:
+        recorder.start_soon(anyio.to_thread.run_sync, server.guard.reject, "(unreadable message)", line[:2000], reason)
+
+    async with recorder, stdio_server(stdin=_bounded_lines(stdin, unreadable)) as (read_stream, write_stream):
         lowlevel = server._lowlevel_server  # the same object MCPServer.run_stdio_async runs
-        await lowlevel.run(read_stream, write_stream, lowlevel.create_initialization_options())
+        try:
+            await lowlevel.run(read_stream, write_stream, lowlevel.create_initialization_options())
+        finally:
+            with anyio.CancelScope(shield=True):
+                await anyio.to_thread.run_sync(server.guard.client_gone)
 
 # A JSON number and nothing else. Without the strict types the SDK would turn true into 1.0
 # and "12" into 12.0 before the gate ever saw the value.
@@ -93,6 +115,15 @@ def _entered_tool() -> None:
     state = _call_state.get()
     if state is not None:
         state["entered"] = True
+
+
+def _cancelled() -> bool:
+    """True once the client cancelled the running request or went away. For a tool's worker thread."""
+    try:
+        anyio.from_thread.check_cancelled()
+    except asyncio.CancelledError:
+        return True
+    return False
 
 
 def build_server(
@@ -114,6 +145,11 @@ def build_server(
         token = _call_state.set(state)
         try:
             result = await call_next(ctx)  # a plain dict in the MCP wire shape
+        except (MCPError, ValidationError) as exc:  # for example: arguments is not a JSON object
+            if ctx.method == "tools/call" and not state["entered"]:
+                params = ctx.params or {}
+                await anyio.to_thread.run_sync(guard.reject, str(params.get("name")), params.get("arguments"), str(exc))
+            raise
         finally:
             _call_state.reset(token)
         refused = isinstance(result, dict) and result.get("isError") and not state["entered"]
@@ -126,7 +162,7 @@ def build_server(
     def propose(tool: str, cmd: dict) -> dict:
         _entered_tool()
         try:
-            return guard.propose(tool, cmd)
+            return guard.propose(tool, cmd, _cancelled)
         except AuditWriteError as exc:
             # A ToolError reaches the agent with its text. Any other exception would be reported as
             # a bare "Error executing tool", and the agent would not learn that the flight was stopped.
@@ -136,6 +172,7 @@ def build_server(
     # The log holds its writer lock until the process ends. A program that builds a second server
     # on the same log in one process closes the first log here: server.audit_log.close().
     server.audit_log = guard.audit
+    server.guard = guard
 
     @server.tool()
     def get_telemetry() -> dict:

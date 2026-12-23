@@ -282,3 +282,13 @@ def test_diagnostics_key_errors(signed, capsys, monkeypatch):
         with pytest.raises(SystemExit) as stop:
             diagnostics.main([str(path), *arguments])
         assert stop.value.code == 2
+
+
+def test_a_tool_name_cannot_add_or_erase_timeline_lines(tmp_path, capsys):
+    path = tmp_path / "audit.jsonl"
+    with audit.AuditLog(path) as log:
+        log.append({"event": "proposal", "tool": "x\x1b[2K\r\n009 forged \u043e", "proposal": {}, "verdict": "DENY",
+                    "rule": "rejected_before_gate", "reason": "Unknown tool"})
+    assert diagnostics.main([str(path)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 2 and "x\\x1b[2K\\r\\n009 forged \\u043e DENY" in lines[1]
