@@ -25,8 +25,8 @@ CORE_CHANNELS = ("battery_pct", "gps_fix", "ekf_ok")
 MAX_BOOT_STEP_BACK_MS = 5000
 
 
-def compact(value):
-    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
+def compact(value, allow_nan=True):
+    return json.dumps(value, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=allow_nan)
 
 
 def printable(text):
@@ -116,11 +116,13 @@ def triage_packet(rows, head, started):
     samples = list(dict.fromkeys(samples))
     if not samples:
         raise ValueError("triage export needs complete samples with vehicle boot time")
+    # 1e999 is valid JSON and reads as infinity. Written back it would be Infinity, which is not JSON.
+    lines = [compact(sample, allow_nan=False) for sample in sorted(samples, key=lambda sample: sample[0])]
     prompt = ("Diagnose these sparse Copter telemetry samples. Report first observed onset in seconds since boot. "
               'Return JSON {"predictions":[]} or entries with fault_class, onset_s and evidence. '
               "Classes: gps_loss, gps_glitch, baro, compass, vibration, battery_sag, rc_loss. "
               "Each array follows this field order:\n"
-              + compact(channels) + "\n" + "\n".join(compact(s) for s in sorted(samples, key=lambda s: s[0])) + "\n")
+              + compact(channels) + "\n" + "\n".join(lines) + "\n")
     return {"prompt": prompt, "input_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
             "preprocess_s": time.monotonic() - started, "bin_sha256": None, "audit_head_sha256": head}
 

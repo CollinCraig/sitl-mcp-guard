@@ -189,6 +189,16 @@ def test_a_measured_unknown_in_a_complete_snapshot_is_kept():
     assert rows_out[0][channels.index("battery_pct")] is None and rows_out[0][channels.index("ekf_ok")] is False
 
 
+def test_a_number_too_large_for_a_float_never_becomes_infinity_in_a_packet(tmp_path, capsys):
+    path, dest = tmp_path / "audit.jsonl", tmp_path / "packet.json"
+    with audit.AuditLog(path) as log:
+        log.append({"event": "observation", "label": "x", "telemetry": snapshot(3000, alt_m=12345.5)})
+    path.write_bytes(path.read_bytes().replace(b"12345.5", b"1e999"))  # valid JSON, and Python reads it as infinity
+    assert audit.verify(path) == 1
+    assert diagnostics.main([str(path), "--triage-json", str(dest)]) == 1
+    assert "FAILED" in capsys.readouterr().err and not dest.exists()
+
+
 @pytest.mark.parametrize("step_back_ms,accepted", [(300, True), (5000, True), (5001, False), (40000, False)])
 def test_a_large_step_back_in_boot_time_is_another_boot_and_is_refused(step_back_ms, accepted):
     rows = [{"seq": seq, "event": "observation", "label": "x", "telemetry": snapshot(boot_ms)}
