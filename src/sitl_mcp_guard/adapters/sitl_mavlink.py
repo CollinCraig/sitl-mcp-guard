@@ -170,7 +170,10 @@ class SitlMavlinkVehicle:
             raise CommandNotSent(problem, state)
         target = (north_m, east_m, alt_m)
         distance = math.dist((state["north_m"], state["east_m"], state["alt_m"]), target)
-        lat, lon = self._lat_lon(north_m, east_m)
+        try:
+            lat, lon = self._lat_lon(north_m, east_m)
+        except ValueError as exc:
+            raise CommandNotSent(f"goto stopped before sending, nothing transmitted: {exc}", state) from exc
         self.master.mav.set_position_target_global_int_send(
             0, self.master.target_system, self.master.target_component,
             mavlink.MAV_FRAME_GLOBAL_RELATIVE_ALT_INT, POSITION_ONLY,
@@ -355,7 +358,12 @@ class SitlMavlinkVehicle:
     def _lat_lon(self, north_m: float, east_m: float) -> tuple[int, int]:
         home_lat, home_lon = self._home
         east_scale = M_PER_E7_DEG * math.cos(math.radians(home_lat * 1e-7))
-        return home_lat + round(north_m / M_PER_E7_DEG), self._short_way(home_lon + round(east_m / east_scale), home_lon)
+        lat = home_lat + round(north_m / M_PER_E7_DEG)
+        delta_lon = round(east_m / east_scale)
+        # Only wrap the destination. A displacement beyond half a turn would decode in the wrong direction.
+        if abs(lat) > 900_000_000 or abs(delta_lon) >= 1_800_000_000:
+            raise ValueError("unrepresentable offset from home")
+        return lat, self._short_way(home_lon + delta_lon, home_lon)
 
     @staticmethod
     def _short_way(lon: int, *measured: int) -> int:

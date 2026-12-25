@@ -14,7 +14,7 @@ from collections import deque
 import pytest
 
 from sitl_mcp_guard import audit
-from sitl_mcp_guard.adapters import FlightModeChanged, VehicleDisarmed, sitl_mavlink
+from sitl_mcp_guard.adapters import CommandNotSent, FlightModeChanged, VehicleDisarmed, sitl_mavlink
 from sitl_mcp_guard.adapters.sitl_mavlink import EKF_REQUIRED, M_PER_E7_DEG, SitlMavlinkVehicle
 from sitl_mcp_guard.guard import Guard
 from sitl_mcp_guard.safety_gate import SafetyPolicy, evaluate
@@ -294,6 +294,21 @@ def test_a_goto_across_the_antimeridian_flies_metres_and_not_round_the_world(fly
     assert state["east_m"] == pytest.approx(east, abs=0.01)  # it used to read 32,700 km the other way
     back = {"type": "goto_ned", "north_m": 0.0, "east_m": 0.0, "alt_m": 10.0, "speed_mps": 2.0}
     assert evaluate(back, state).allowed  # and every later move was denied by step_distance
+
+
+@pytest.mark.parametrize("home_lat, north, east", [
+    (899_999_500, 0.0, 30.0),  # wrapping would turn 30 m east into 4.97 m west
+    (-899_999_500, 0.0, -30.0),
+    (899_999_500, 10.0, 0.0),  # beyond the north pole
+    (-899_999_500, -10.0, 0.0),
+])
+def test_unrepresentable_polar_goto_sends_nothing(flying, link, monkeypatch, home_lat, north, east):
+    monkeypatch.setattr(sys.modules[__name__], "HOME_LAT", home_lat)
+    monkeypatch.setattr(sys.modules[__name__], "HOME_LON", 0)
+    link.lat, link.lon = home_lat, 0
+    with pytest.raises(CommandNotSent, match="unrepresentable offset"):
+        flying.goto_ned(north, east, 10.0, 2.0)
+    assert link.sent == []
 
 
 @pytest.mark.parametrize("lon", [2**31 - 1, -(2**31), 1_800_000_001])
