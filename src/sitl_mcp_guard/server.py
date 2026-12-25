@@ -47,12 +47,10 @@ INSTRUCTIONS = (
 # The SDK's JSON parser stops at 4300 digits and then drops the whole message: no reply and
 # no audit record. No real coordinate, speed or request id comes near 600 digits.
 MAX_INT_DIGITS = 600
-# A JSON string, or a JSON number with its integer digits in group 1. Strings come first so
-# digits inside one are never taken for a number. Neither branch can fail after its first
-# character, so the scan is linear even on a line that is not valid JSON.
-_STRING_OR_NUMBER = re.compile(
-    r'"(?:[^"\\]|\\.|\\\Z)*(?:"|\Z)|-?([0-9]+)(?:\.[0-9]*)?(?:[eE][-+]?[0-9]*)?', re.DOTALL
-)
+# What decides where the numbers of a JSON line are: an escaped character, a quote, or a JSON number with
+# its integer digits in group 1. One match never spans a whole string: re keeps some 260 bytes for every
+# character that a repeated group matches, so a string of 10 MB would take 2.6 GB.
+_ESCAPE_QUOTE_OR_NUMBER = re.compile(r'\\.|"|-?([0-9]+)(?:\.[0-9]*)?(?:[eE][-+]?[0-9]*)?', re.DOTALL)
 
 
 def bound_json_integers(line: str) -> str:
@@ -64,13 +62,15 @@ def bound_json_integers(line: str) -> str:
     key is not one the gate reads. A number that is the request id comes back as that string.
     """
 
-    def replace(match: re.Match) -> str:
-        digits = match.group(1)
-        if digits is None or len(digits) <= MAX_INT_DIGITS:
-            return match.group(0)
-        return f'"<number with {len(digits)} integer digits: too large to read>"'
-
-    return _STRING_OR_NUMBER.sub(replace, line)
+    parts, done, in_string = [], 0, False
+    for match in _ESCAPE_QUOTE_OR_NUMBER.finditer(line):
+        if match.group(0) == '"':
+            in_string = not in_string
+        elif not in_string and len(match.group(1) or "") > MAX_INT_DIGITS:  # digits inside a string are text
+            digits = len(match.group(1))
+            parts += line[done:match.start()], f'"<number with {digits} integer digits: too large to read>"'
+            done = match.end()
+    return "".join([*parts, line[done:]]) if parts else line
 
 
 def _tool_call(line: str) -> JSONRPCRequest | None:

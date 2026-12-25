@@ -19,6 +19,7 @@ import subprocess
 import sys
 import threading
 import time
+import tracemalloc
 from pathlib import Path
 
 import pytest
@@ -326,6 +327,19 @@ def test_the_integer_bound_is_linear_on_hostile_lines():
     for line in hostile:
         server.bound_json_integers(line)
     assert time.perf_counter() - started < 5.0  # a quadratic scan of these would take minutes
+
+
+@pytest.mark.parametrize("text", ["a" * 200_000, "\\n" * 100_000], ids=["plain", "escapes"])
+def test_the_integer_bound_does_not_multiply_the_memory_of_a_long_string(text):
+    line = message('{"note":"%s","alt_m":%s}' % (text, "1" * 700))
+    tracemalloc.start()
+    try:
+        bounded = server.bound_json_integers(line)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert bounded == line.replace("1" * 700, '"<number with 700 integer digits: too large to read>"')
+    assert peak < 10 * len(line)  # it was more than 60 times the line
 
 
 def _mcp_version() -> tuple[int, ...]:
