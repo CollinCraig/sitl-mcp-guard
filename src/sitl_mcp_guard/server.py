@@ -47,10 +47,11 @@ INSTRUCTIONS = (
 # The SDK's JSON parser stops at 4300 digits and then drops the whole message: no reply and
 # no audit record. No real coordinate, speed or request id comes near 600 digits.
 MAX_INT_DIGITS = 600
-# What decides where the numbers of a JSON line are: an escaped character, a quote, or a JSON number with
-# its integer digits in group 1. One match never spans a whole string: re keeps some 260 bytes for every
+_TOO_MANY_DIGITS = re.compile(r"(?<![0-9])[0-9]{%d}" % (MAX_INT_DIGITS + 1))
+# What decides where the numbers of a JSON line are: a quote, an escaped quote or backslash, or a JSON number
+# with its integer digits in group 1. One match never spans a whole string: re keeps some 260 bytes for every
 # character that a repeated group matches, so a string of 10 MB would take 2.6 GB.
-_ESCAPE_QUOTE_OR_NUMBER = re.compile(r'\\.|"|-?([0-9]+)(?:\.[0-9]*)?(?:[eE][-+]?[0-9]*)?', re.DOTALL)
+_QUOTE_OR_NUMBER = re.compile(r'"|\\["\\]|-?([0-9]+)(?:\.[0-9]*)?(?:[eE][-+]?[0-9]*)?')
 
 
 def bound_json_integers(line: str) -> str:
@@ -61,9 +62,10 @@ def bound_json_integers(line: str) -> str:
     (rejected_before_gate). Inside a waypoint the gate itself denies it, or ignores it when the
     key is not one the gate reads. A number that is the request id comes back as that string.
     """
-
+    if _TOO_MANY_DIGITS.search(line) is None:
+        return line
     parts, done, in_string = [], 0, False
-    for match in _ESCAPE_QUOTE_OR_NUMBER.finditer(line):
+    for match in _QUOTE_OR_NUMBER.finditer(line):
         if match.group(0) == '"':
             in_string = not in_string
         elif not in_string and len(match.group(1) or "") > MAX_INT_DIGITS:  # digits inside a string are text
