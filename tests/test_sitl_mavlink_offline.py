@@ -8,6 +8,7 @@ reads what comes back.
 from __future__ import annotations
 
 import math
+import sys
 from collections import deque
 
 import pytest
@@ -279,6 +280,31 @@ def test_north_east_conversion_and_its_inverse(vehicle):
         assert isinstance(lat, int) and isinstance(lon, int)
         assert vehicle._north_east(lat, lon) == (pytest.approx(north, abs=0.01), pytest.approx(east, abs=0.01))
     assert vehicle._lat_lon(0.0, 0.0) == (HOME_LAT, HOME_LON)
+
+
+@pytest.mark.parametrize("home_lon, east", [(1_799_999_000, 30.0), (-1_799_999_000, -30.0)], ids=["eastward", "westward"])
+def test_a_goto_across_the_antimeridian_flies_metres_and_not_round_the_world(flying, link, monkeypatch, home_lon, east):
+    monkeypatch.setattr(sys.modules[__name__], "HOME_LON", home_lon)  # what the link reports as home
+    link.lon = home_lon
+    assert flying.telemetry()["east_m"] == 0.0
+    flying.goto_ned(0.0, east, 10.0, 2.0)
+    (target,) = [entry for entry in link.sent if entry[0] == "target"]
+    assert -1_800_000_000 <= target[2] < 1_800_000_000 and (target[2] < 0) is (home_lon > 0)  # valid, on the other side
+    state = flying.telemetry()
+    assert state["east_m"] == pytest.approx(east, abs=0.01)  # it used to read 32,700 km the other way
+    back = {"type": "goto_ned", "north_m": 0.0, "east_m": 0.0, "alt_m": 10.0, "speed_mps": 2.0}
+    assert evaluate(back, state).allowed  # and every later move was denied by step_distance
+
+
+@pytest.mark.parametrize("lon", [2**31 - 1, -(2**31), 1_800_000_001])
+def test_a_longitude_that_is_none_is_never_folded_onto_a_place_near_home(vehicle, lon):
+    turn = 3_600_000_000
+    vehicle._home = (HOME_LAT, lon - turn if lon > 0 else lon + turn)  # a whole turn away, so it would fold onto home
+    north, east = vehicle._north_east(HOME_LAT, lon)
+    assert abs(east) > 30_000_000
+    state = {**vehicle.telemetry(), "north_m": north, "east_m": east}
+    decision = evaluate({"type": "takeoff", "alt_m": 10.0}, state)
+    assert (decision.allowed, decision.rule) == (False, "geofence")
 
 
 @pytest.mark.parametrize("flags,ok", [

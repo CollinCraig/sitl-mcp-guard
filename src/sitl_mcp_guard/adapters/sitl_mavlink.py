@@ -350,12 +350,25 @@ class SitlMavlinkVehicle:
     def _north_east(self, lat: int, lon: int) -> tuple[float, float]:
         home_lat, home_lon = self._home
         east_scale = M_PER_E7_DEG * math.cos(math.radians(home_lat * 1e-7))
-        return (lat - home_lat) * M_PER_E7_DEG, (lon - home_lon) * east_scale
+        return (lat - home_lat) * M_PER_E7_DEG, self._short_way(lon - home_lon, lon, home_lon) * east_scale
 
     def _lat_lon(self, north_m: float, east_m: float) -> tuple[int, int]:
         home_lat, home_lon = self._home
         east_scale = M_PER_E7_DEG * math.cos(math.radians(home_lat * 1e-7))
-        return home_lat + round(north_m / M_PER_E7_DEG), home_lon + round(east_m / east_scale)
+        return home_lat + round(north_m / M_PER_E7_DEG), self._short_way(home_lon + round(east_m / east_scale), home_lon)
+
+    @staticmethod
+    def _short_way(lon: int, *measured: int) -> int:
+        """A longitude, or a difference of two, brought into [-180, 180) degrees (in 1e-7 degrees).
+
+        The antimeridian may lie between home and the vehicle: from 179.9999 to -179.9999 degrees is metres.
+        measured are the longitudes it was computed from. When one is not in [-180, 180] degrees, nothing is
+        changed: a corrupt value stays far away, where the gate denies it, and is never folded onto a place near home.
+        """
+        half_turn = 1_800_000_000
+        if any(abs(value) > half_turn for value in measured):
+            return lon
+        return (lon + half_turn) % (2 * half_turn) - half_turn
 
     def _command(self, command: int, *params: float, timeout_s: float = 3.0) -> None:
         """Send one COMMAND_LONG and require this vehicle to answer MAV_RESULT_ACCEPTED."""
